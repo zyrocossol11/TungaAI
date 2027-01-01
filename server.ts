@@ -49,6 +49,13 @@ import {
   writeLocalStrataConfig,
 } from './server/store';
 import { chunkRegulationText } from './server/vectorEngine';
+import {
+  applyUpdate,
+  checkForUpdates,
+  connectGitRemote,
+  UPDATE_RESTART_EXIT_CODE,
+  writeUpdatePreferences,
+} from './server/updater';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -358,6 +365,67 @@ app.post('/api/settings/clear-strata', requireLoopback, (_req, res) => {
   clearLocalStrataConfig();
   const provider = getActiveProvider();
   res.json({ ok: true, mode: provider.mode, providerLabel: provider.providerLabel });
+});
+
+// ------------------------------------------------------------------
+// Auto-Update (Loopback-only Git updater)
+// ------------------------------------------------------------------
+
+app.get('/api/update/status', requireLoopback, async (req, res) => {
+  try {
+    const fetchRemote = String(req.query.fetch || '1') !== '0';
+    const status = await checkForUpdates(fetchRemote);
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Güncelleme durumu alınamadı.',
+    });
+  }
+});
+
+app.put('/api/update/preferences', requireLoopback, (req, res) => {
+  try {
+    const prefs = writeUpdatePreferences({
+      autoCheckOnLaunch: req.body?.autoCheckOnLaunch,
+      autoApplyOnLaunch: req.body?.autoApplyOnLaunch,
+    });
+    res.json({ ok: true, preferences: prefs });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Güncelleme tercihleri kaydedilemedi.',
+    });
+  }
+});
+
+app.post('/api/update/connect-repo', requireLoopback, async (req, res) => {
+  try {
+    const repoUrl = String(req.body?.repoUrl || '').trim();
+    const status = await connectGitRemote(repoUrl);
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Depo bağlanamadı.',
+    });
+  }
+});
+
+app.post('/api/update/apply', requireLoopback, async (_req, res) => {
+  try {
+    const result = await applyUpdate();
+    res.json(result);
+    if (result.willRestart) {
+      // Allow HTTP response to flush, then exit with restart code 75 for start-mac.command
+      setTimeout(() => {
+        process.exit(UPDATE_RESTART_EXIT_CODE);
+      }, 600);
+    }
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Güncelleme uygulanamadı.',
+    });
+  }
 });
 
 // ------------------------------------------------------------------

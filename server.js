@@ -1,8 +1,8 @@
 // server.ts
 import "dotenv/config";
-import crypto3 from "node:crypto";
-import fs2 from "node:fs";
-import path3 from "node:path";
+import crypto4 from "node:crypto";
+import fs3 from "node:fs";
+import path4 from "node:path";
 import express from "express";
 import multer from "multer";
 
@@ -1123,23 +1123,37 @@ function clearLocalStrataConfig() {
 function maskUrl(urlStr) {
   try {
     const u = new URL(urlStr);
-    const hostParts = u.hostname.split(".");
-    const maskedHost = hostParts.length === 4 ? `${hostParts[0]}.${hostParts[1]}.x.x` : u.hostname;
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(u.hostname);
+    let maskedHost = u.hostname;
+    if (isIpv4) {
+      const octets = u.hostname.split(".");
+      maskedHost = `${octets[0]}.${octets[1]}.x.x`;
+    } else if (u.hostname.endsWith(".ts.net")) {
+      const parts = u.hostname.split(".");
+      maskedHost = parts.length >= 4 ? `${parts[0]}.\u2022\u2022\u2022\u2022.${parts.slice(-2).join(".")}` : u.hostname;
+    }
     return `${u.protocol}//${maskedHost}${u.port ? `:${u.port}` : ""}${u.pathname}`;
   } catch {
     return "Ge\xE7ersiz URL";
   }
 }
 function validateStrataBaseUrl(rawUrl) {
-  const trimmed = (rawUrl || "").trim().replace(/\/+$/, "");
+  let trimmed = (rawUrl || "").trim().replace(/\/+$/, "");
   if (!trimmed) {
-    throw new Error("Strata sunucu adresi bo\u015F b\u0131rak\u0131lamaz (\xF6r. http://100.110.x.x:8080/v1).");
+    throw new Error(
+      "Strata sunucu adresi bo\u015F b\u0131rak\u0131lamaz (\xF6r. https://sunucu.tail12345.ts.net/v1 veya http://sunucu.tail12345.ts.net:8080/v1)."
+    );
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `http://${trimmed}`;
   }
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("Ge\xE7ersiz URL format\u0131. \xD6rnek: http://100.110.x.x:8080/v1");
+    throw new Error(
+      "Ge\xE7ersiz adres format\u0131. \xD6rnek: https://sunucu.tail12345.ts.net/v1 veya http://sunucu.tail12345.ts.net:8080/v1"
+    );
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Yaln\u0131zca http:// veya https:// adresleri desteklenir.");
@@ -1235,14 +1249,17 @@ async function testStrataConnection(baseUrlInput, apiKeyInput) {
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       throw new Error(
-        "Strata sunucusuna ba\u011Flant\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (12 sn). Tailscale ba\u011Flant\u0131s\u0131n\u0131 ve port 8080 eri\u015Fimini kontrol edin."
+        "Strata sunucusuna ba\u011Flant\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (12 sn). Tailscale MagicDNS ba\u011Flant\u0131s\u0131n\u0131 ve port bilgisini kontrol edin."
       );
     }
     if (err instanceof Error && err.message.startsWith("Strata")) {
       throw err;
     }
+    const detail = err instanceof Error ? err.message : "A\u011F hatas\u0131";
+    const causeCode = err?.cause?.code;
+    const dnsHint = causeCode === "ENOTFOUND" || detail.includes("ENOTFOUND") ? " MagicDNS ad\u0131 \xE7\xF6z\xFCmlenemedi; Tailscale istemcisinin a\xE7\u0131k ve MagicDNS\u2019in etkin oldu\u011Fundan emin olun." : " Tailscale ba\u011Flant\u0131s\u0131n\u0131n ve protokol\xFCn (http:// veya https://) do\u011Fru oldu\u011Fundan emin olun.";
     throw new Error(
-      `Strata sunucusuna ula\u015F\u0131lamad\u0131 (${baseUrl}): ${err instanceof Error ? err.message : "A\u011F hatas\u0131"}. Tailscale ba\u011Flant\u0131s\u0131n\u0131n a\xE7\u0131k oldu\u011Fundan emin olun.`
+      `Strata sunucusuna ula\u015F\u0131lamad\u0131 (${baseUrl}): ${detail}.${dnsHint}`
     );
   } finally {
     clearTimeout(timeout);
@@ -1847,6 +1864,331 @@ async function runSingleJob(jobId) {
   }
 }
 
+// server/updater.ts
+import { execFile } from "node:child_process";
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
+import path3 from "node:path";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
+var PROJECT_ROOT2 = path3.resolve(process.cwd());
+var UPDATE_CONFIG_PATH = path3.join(PROJECT_ROOT2, ".update-config.json");
+var DEPS_HASH_PATH = path3.join(PROJECT_ROOT2, ".deps-hash");
+var UPDATE_RESTART_EXIT_CODE = 75;
+function validateGitRemoteUrl(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) {
+    throw new Error("GitHub depo adresi bo\u015F b\u0131rak\u0131lamaz (\xF6r. https://github.com/kullanici/tunga-ai.git).");
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error("Ge\xE7ersiz depo adresi.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Ge\xE7ersiz URL format\u0131. \xD6rnek: https://github.com/kullanici/tunga-ai.git");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("G\xFCvenlik nedeniyle yaln\u0131zca https:// Git depo adresleri desteklenir.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URL i\xE7inde kullan\u0131c\u0131 ad\u0131 veya token bulundurmay\u0131n.");
+  }
+  if (!parsed.pathname || parsed.pathname === "/") {
+    throw new Error("Depo yolu eksik (\xF6r. https://github.com/kullanici/tunga-ai.git).");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+function didDependenciesChange(changedFiles) {
+  return changedFiles.some((f) => {
+    const base = f.trim().replace(/^\/+/, "");
+    return base === "package.json" || base === "package-lock.json";
+  });
+}
+function computePackageJsonHash() {
+  const pkgPath = path3.join(PROJECT_ROOT2, "package.json");
+  const lockPath = path3.join(PROJECT_ROOT2, "package-lock.json");
+  const h = crypto3.createHash("sha256");
+  if (fs2.existsSync(pkgPath)) {
+    h.update(fs2.readFileSync(pkgPath));
+  }
+  if (fs2.existsSync(lockPath)) {
+    h.update(fs2.readFileSync(lockPath));
+  }
+  return h.digest("hex");
+}
+function saveDepsHash() {
+  try {
+    fs2.writeFileSync(DEPS_HASH_PATH, computePackageJsonHash(), "utf8");
+  } catch {
+  }
+}
+function readUpdatePreferences() {
+  if (!fs2.existsSync(UPDATE_CONFIG_PATH)) {
+    return { autoCheckOnLaunch: true, autoApplyOnLaunch: true };
+  }
+  try {
+    const raw = JSON.parse(fs2.readFileSync(UPDATE_CONFIG_PATH, "utf8"));
+    return {
+      autoCheckOnLaunch: raw.autoCheckOnLaunch !== false,
+      autoApplyOnLaunch: raw.autoApplyOnLaunch !== false
+    };
+  } catch {
+    return { autoCheckOnLaunch: true, autoApplyOnLaunch: true };
+  }
+}
+function writeUpdatePreferences(prefs) {
+  const current = readUpdatePreferences();
+  const next = {
+    autoCheckOnLaunch: typeof prefs.autoCheckOnLaunch === "boolean" ? prefs.autoCheckOnLaunch : current.autoCheckOnLaunch,
+    autoApplyOnLaunch: typeof prefs.autoApplyOnLaunch === "boolean" ? prefs.autoApplyOnLaunch : current.autoApplyOnLaunch
+  };
+  fs2.writeFileSync(UPDATE_CONFIG_PATH, JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+async function runCmd(cmd, args, timeoutMs = 12e4) {
+  const { stdout } = await execFileAsync(cmd, args, {
+    cwd: PROJECT_ROOT2,
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024
+  });
+  return (stdout || "").trim();
+}
+async function isGitRepository() {
+  try {
+    const out = await runCmd("git", ["rev-parse", "--is-inside-work-tree"], 1e4);
+    return out === "true";
+  } catch {
+    return false;
+  }
+}
+async function getCurrentBranch() {
+  try {
+    const b = await runCmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], 1e4);
+    if (b && b !== "HEAD") return b;
+  } catch {
+  }
+  try {
+    const sym = await runCmd("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], 1e4);
+    if (sym.startsWith("origin/")) return sym.slice("origin/".length);
+  } catch {
+  }
+  return "main";
+}
+async function checkForUpdates(fetchRemote = true) {
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const preferences = readUpdatePreferences();
+  const isRepo = await isGitRepository();
+  if (!isRepo) {
+    return {
+      isGitRepo: false,
+      remoteUrl: null,
+      branch: null,
+      currentCommit: null,
+      currentMessage: null,
+      currentDate: null,
+      remoteCommit: null,
+      commitsBehind: 0,
+      pendingChanges: [],
+      depsWillChange: false,
+      dirtyTrackedFiles: 0,
+      updateAvailable: false,
+      checkedAt,
+      preferences
+    };
+  }
+  let remoteUrl = null;
+  try {
+    remoteUrl = await runCmd("git", ["remote", "get-url", "origin"], 1e4);
+  } catch {
+    remoteUrl = null;
+  }
+  const branch = await getCurrentBranch();
+  let currentCommit = null;
+  let currentMessage = null;
+  let currentDate = null;
+  try {
+    const logLine = await runCmd("git", ["log", "-1", "--format=%h%x1f%s%x1f%cs"], 1e4);
+    const [h, m, d] = logLine.split("");
+    currentCommit = h || null;
+    currentMessage = m || null;
+    currentDate = d || null;
+  } catch {
+  }
+  let dirtyTrackedFiles = 0;
+  try {
+    const statusOut = await runCmd("git", ["status", "--porcelain", "--untracked-files=no"], 1e4);
+    dirtyTrackedFiles = statusOut ? statusOut.split("\n").filter(Boolean).length : 0;
+  } catch {
+    dirtyTrackedFiles = 0;
+  }
+  if (!remoteUrl) {
+    return {
+      isGitRepo: true,
+      remoteUrl: null,
+      branch,
+      currentCommit,
+      currentMessage,
+      currentDate,
+      remoteCommit: null,
+      commitsBehind: 0,
+      pendingChanges: [],
+      depsWillChange: false,
+      dirtyTrackedFiles,
+      updateAvailable: false,
+      checkedAt,
+      preferences,
+      error: "Git deposunda \u201Corigin\u201D uzak adresi tan\u0131ml\u0131 de\u011Fil."
+    };
+  }
+  try {
+    if (fetchRemote) {
+      await runCmd("git", ["fetch", "--quiet", "origin", branch], 3e4);
+    }
+    const targetRef = `origin/${branch}`;
+    const remoteCommit = await runCmd("git", ["rev-parse", "--short", targetRef], 1e4);
+    const countStr = await runCmd("git", ["rev-list", "--count", `HEAD..${targetRef}`], 1e4);
+    const commitsBehind = Number.parseInt(countStr, 10) || 0;
+    let pendingChanges = [];
+    let depsWillChange = false;
+    if (commitsBehind > 0) {
+      const logRaw = await runCmd(
+        "git",
+        ["log", `HEAD..${targetRef}`, "-n", "5", "--format=%h%x1f%s%x1f%cs"],
+        1e4
+      );
+      pendingChanges = logRaw ? logRaw.split("\n").filter(Boolean).map((line) => {
+        const [hash, message, date] = line.split("");
+        return { hash: hash || "", message: message || "", date: date || "" };
+      }) : [];
+      const diffOut = await runCmd("git", ["diff", "--name-only", `HEAD..${targetRef}`], 1e4);
+      const changedFiles = diffOut ? diffOut.split("\n").filter(Boolean) : [];
+      depsWillChange = didDependenciesChange(changedFiles);
+    }
+    return {
+      isGitRepo: true,
+      remoteUrl,
+      branch,
+      currentCommit,
+      currentMessage,
+      currentDate,
+      remoteCommit,
+      commitsBehind,
+      pendingChanges,
+      depsWillChange,
+      dirtyTrackedFiles,
+      updateAvailable: commitsBehind > 0,
+      checkedAt,
+      preferences
+    };
+  } catch (err) {
+    return {
+      isGitRepo: true,
+      remoteUrl,
+      branch,
+      currentCommit,
+      currentMessage,
+      currentDate,
+      remoteCommit: null,
+      commitsBehind: 0,
+      pendingChanges: [],
+      depsWillChange: false,
+      dirtyTrackedFiles,
+      updateAvailable: false,
+      checkedAt,
+      preferences,
+      error: `Uzak depo kontrol edilemedi: ${err instanceof Error ? err.message.slice(0, 200) : "A\u011F hatas\u0131"}`
+    };
+  }
+}
+async function connectGitRemote(rawUrl) {
+  const safeUrl = validateGitRemoteUrl(rawUrl);
+  const alreadyRepo = await isGitRepository();
+  if (!alreadyRepo) {
+    await runCmd("git", ["init"], 15e3);
+  }
+  try {
+    await runCmd("git", ["remote", "get-url", "origin"], 1e4);
+    await runCmd("git", ["remote", "set-url", "origin", safeUrl], 1e4);
+  } catch {
+    await runCmd("git", ["remote", "add", "origin", safeUrl], 1e4);
+  }
+  let branch = "main";
+  try {
+    const lsOut = await runCmd("git", ["ls-remote", "--symref", "origin", "HEAD"], 2e4);
+    const match = lsOut.match(/ref:\s+refs\/heads\/([^\s]+)\s+HEAD/);
+    if (match && match[1]) branch = match[1];
+  } catch {
+    throw new Error("GitHub deposuna eri\u015Filemedi. Depo adresini ve internet ba\u011Flant\u0131s\u0131n\u0131 kontrol edin.");
+  }
+  await runCmd("git", ["fetch", "origin", branch], 45e3);
+  let hasHead = false;
+  try {
+    await runCmd("git", ["rev-parse", "HEAD"], 1e4);
+    hasHead = true;
+  } catch {
+    hasHead = false;
+  }
+  if (!hasHead) {
+    await runCmd("git", ["checkout", "-B", branch, "--track", `origin/${branch}`], 2e4).catch(
+      async () => {
+        await runCmd("git", ["reset", "--hard", `origin/${branch}`], 2e4);
+        await runCmd("git", ["branch", "-M", branch], 1e4);
+        await runCmd("git", ["branch", `--set-upstream-to=origin/${branch}`, branch], 1e4);
+      }
+    );
+  }
+  return checkForUpdates(false);
+}
+async function applyUpdate() {
+  const isRepo = await isGitRepository();
+  if (!isRepo) {
+    throw new Error("Bu klas\xF6r hen\xFCz bir Git deposuna ba\u011Fl\u0131 de\u011Fil. \xD6nce GitHub depo adresini ba\u011Flay\u0131n.");
+  }
+  const statusOut = await runCmd("git", ["status", "--porcelain", "--untracked-files=no"], 1e4);
+  if (statusOut.trim().length > 0) {
+    throw new Error(
+      "Yerel kaynak dosyalarda kaydedilmemi\u015F de\u011Fi\u015Fiklikler var. Veri kayb\u0131n\u0131 \xF6nlemek i\xE7in otomatik g\xFCncelleme durduruldu (data/ ve .local-config.json bu kontrolden muaft\u0131r)."
+    );
+  }
+  const branch = await getCurrentBranch();
+  const oldHead = await runCmd("git", ["rev-parse", "HEAD"], 1e4);
+  const oldShort = oldHead.slice(0, 7);
+  await runCmd("git", ["fetch", "origin", branch], 45e3);
+  await runCmd("git", ["pull", "--ff-only", "origin", branch], 45e3);
+  const newHead = await runCmd("git", ["rev-parse", "HEAD"], 1e4);
+  const newShort = newHead.slice(0, 7);
+  if (oldHead === newHead) {
+    return {
+      ok: true,
+      fromCommit: oldShort,
+      toCommit: newShort,
+      depsInstalled: false,
+      rebuilt: false,
+      willRestart: false,
+      message: "Uygulama zaten g\xFCncel."
+    };
+  }
+  const diffOut = await runCmd("git", ["diff", "--name-only", oldHead, newHead], 1e4);
+  const changedFiles = diffOut ? diffOut.split("\n").filter(Boolean) : [];
+  const needInstall = didDependenciesChange(changedFiles);
+  if (needInstall) {
+    await runCmd("npm", ["install", "--no-audit", "--no-fund"], 18e4);
+    saveDepsHash();
+  }
+  await runCmd("npm", ["run", "build"], 18e4);
+  return {
+    ok: true,
+    fromCommit: oldShort,
+    toCommit: newShort,
+    depsInstalled: needInstall,
+    rebuilt: true,
+    willRestart: true,
+    message: needInstall ? `G\xFCncellendi (${oldShort} \u2192 ${newShort}), yeni paketler kuruldu ve yeniden derlendi. Sunucu yeniden ba\u015Flat\u0131l\u0131yor...` : `G\xFCncellendi (${oldShort} \u2192 ${newShort}), npm install atland\u0131 (paketler de\u011Fi\u015Fmedi) ve yeniden derlendi. Sunucu yeniden ba\u015Flat\u0131l\u0131yor...`
+  };
+}
+
 // server.ts
 var PORT = Number(process.env.PORT || 3e3);
 var isProduction = process.env.NODE_ENV === "production";
@@ -2084,6 +2426,58 @@ app.post("/api/settings/clear-strata", requireLoopback, (_req, res) => {
   const provider = getActiveProvider();
   res.json({ ok: true, mode: provider.mode, providerLabel: provider.providerLabel });
 });
+app.get("/api/update/status", requireLoopback, async (req, res) => {
+  try {
+    const fetchRemote = String(req.query.fetch || "1") !== "0";
+    const status = await checkForUpdates(fetchRemote);
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "G\xFCncelleme durumu al\u0131namad\u0131."
+    });
+  }
+});
+app.put("/api/update/preferences", requireLoopback, (req, res) => {
+  try {
+    const prefs = writeUpdatePreferences({
+      autoCheckOnLaunch: req.body?.autoCheckOnLaunch,
+      autoApplyOnLaunch: req.body?.autoApplyOnLaunch
+    });
+    res.json({ ok: true, preferences: prefs });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : "G\xFCncelleme tercihleri kaydedilemedi."
+    });
+  }
+});
+app.post("/api/update/connect-repo", requireLoopback, async (req, res) => {
+  try {
+    const repoUrl = String(req.body?.repoUrl || "").trim();
+    const status = await connectGitRemote(repoUrl);
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "Depo ba\u011Flanamad\u0131."
+    });
+  }
+});
+app.post("/api/update/apply", requireLoopback, async (_req, res) => {
+  try {
+    const result = await applyUpdate();
+    res.json(result);
+    if (result.willRestart) {
+      setTimeout(() => {
+        process.exit(UPDATE_RESTART_EXIT_CODE);
+      }, 600);
+    }
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "G\xFCncelleme uygulanamad\u0131."
+    });
+  }
+});
 app.get("/api/students", (_req, res) => {
   const store = getStore();
   res.json({
@@ -2117,7 +2511,7 @@ app.post("/api/students", (req, res) => {
     });
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
-      id: `stu_${crypto3.randomBytes(4).toString("hex")}`,
+      id: `stu_${crypto4.randomBytes(4).toString("hex")}`,
       is_demo: false,
       created_at: now,
       updated_at: now,
@@ -2284,7 +2678,7 @@ app.post("/api/students/import", (req, res) => {
       });
       totalPiiWarnings += warnings.length;
       store.students.push({
-        id: `stu_${crypto3.randomBytes(4).toString("hex")}`,
+        id: `stu_${crypto4.randomBytes(4).toString("hex")}`,
         is_demo: false,
         created_at: now,
         updated_at: now,
@@ -2360,7 +2754,7 @@ app.post("/api/regulations", upload.single("file"), async (req, res) => {
     const title = String(req.body?.title || sourceFileName || "Yeni Y\xF6netmelik").trim();
     const trackRaw = String(req.body?.track || "Genel").trim();
     const track = trackRaw === "Genel" ? "Genel" : sanitizeTrack(trackRaw);
-    const regId = `reg_${crypto3.randomBytes(4).toString("hex")}`;
+    const regId = `reg_${crypto4.randomBytes(4).toString("hex")}`;
     const chunks = chunkRegulationText(regId, text, 500, 800);
     const doc = {
       id: regId,
@@ -2641,8 +3035,8 @@ app.use((err, _req, res, _next) => {
 });
 async function startServer() {
   getStore();
-  const distDir = path3.resolve(process.cwd(), "dist");
-  const serveStatic = isProduction || fs2.existsSync(path3.join(distDir, "index.html"));
+  const distDir = path4.resolve(process.cwd(), "dist");
+  const serveStatic = isProduction || fs3.existsSync(path4.join(distDir, "index.html"));
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -2656,7 +3050,7 @@ async function startServer() {
       if (req.path.startsWith("/api/")) {
         return res.status(404).json({ error: "API u\xE7 noktas\u0131 bulunamad\u0131." });
       }
-      res.sendFile(path3.join(distDir, "index.html"));
+      res.sendFile(path4.join(distDir, "index.html"));
     });
   }
   app.listen(PORT, "0.0.0.0", () => {

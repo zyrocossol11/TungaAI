@@ -14,11 +14,19 @@ export interface ActiveProviderInfo {
 export function maskUrl(urlStr: string): string {
   try {
     const u = new URL(urlStr);
-    const hostParts = u.hostname.split('.');
-    const maskedHost =
-      hostParts.length === 4
-        ? `${hostParts[0]}.${hostParts[1]}.x.x`
-        : u.hostname;
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(u.hostname);
+    let maskedHost = u.hostname;
+    if (isIpv4) {
+      const octets = u.hostname.split('.');
+      maskedHost = `${octets[0]}.${octets[1]}.x.x`;
+    } else if (u.hostname.endsWith('.ts.net')) {
+      const parts = u.hostname.split('.');
+      // e.g. strata-srv.tail12ab34.ts.net -> strata-srv.••••.ts.net
+      maskedHost =
+        parts.length >= 4
+          ? `${parts[0]}.••••.${parts.slice(-2).join('.')}`
+          : u.hostname;
+    }
     return `${u.protocol}//${maskedHost}${u.port ? `:${u.port}` : ''}${u.pathname}`;
   } catch {
     return 'Geçersiz URL';
@@ -26,15 +34,23 @@ export function maskUrl(urlStr: string): string {
 }
 
 export function validateStrataBaseUrl(rawUrl: string): string {
-  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  let trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) {
-    throw new Error('Strata sunucu adresi boş bırakılamaz (ör. http://100.110.x.x:8080/v1).');
+    throw new Error(
+      'Strata sunucu adresi boş bırakılamaz (ör. https://sunucu.tail12345.ts.net/v1 veya http://sunucu.tail12345.ts.net:8080/v1).',
+    );
+  }
+  // If user pasted a bare MagicDNS hostname (e.g. strata.tail12345.ts.net:8080/v1), default to http://
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `http://${trimmed}`;
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Geçersiz URL formatı. Örnek: http://100.110.x.x:8080/v1');
+    throw new Error(
+      'Geçersiz adres formatı. Örnek: https://sunucu.tail12345.ts.net/v1 veya http://sunucu.tail12345.ts.net:8080/v1',
+    );
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Yalnızca http:// veya https:// adresleri desteklenir.');
@@ -45,7 +61,7 @@ export function validateStrataBaseUrl(rawUrl: string): string {
   if (parsed.hostname === '169.254.169.254' || parsed.hostname === 'metadata.google.internal') {
     throw new Error('Bu adres güvenlik nedeniyle kullanılamaz.');
   }
-  // Auto-append /v1 if user entered only http://host:port
+  // Auto-append /v1 if user entered only scheme://host(:port)
   if (!parsed.pathname || parsed.pathname === '/') {
     parsed.pathname = '/v1';
   }
@@ -149,14 +165,20 @@ export async function testStrataConnection(
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(
-        'Strata sunucusuna bağlantı zaman aşımına uğradı (12 sn). Tailscale bağlantısını ve port 8080 erişimini kontrol edin.',
+        'Strata sunucusuna bağlantı zaman aşımına uğradı (12 sn). Tailscale MagicDNS bağlantısını ve port bilgisini kontrol edin.',
       );
     }
     if (err instanceof Error && err.message.startsWith('Strata')) {
       throw err;
     }
+    const detail = err instanceof Error ? err.message : 'Ağ hatası';
+    const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
+    const dnsHint =
+      causeCode === 'ENOTFOUND' || detail.includes('ENOTFOUND')
+        ? ' MagicDNS adı çözümlenemedi; Tailscale istemcisinin açık ve MagicDNS’in etkin olduğundan emin olun.'
+        : ' Tailscale bağlantısının ve protokolün (http:// veya https://) doğru olduğundan emin olun.';
     throw new Error(
-      `Strata sunucusuna ulaşılamadı (${baseUrl}): ${err instanceof Error ? err.message : 'Ağ hatası'}. Tailscale bağlantısının açık olduğundan emin olun.`,
+      `Strata sunucusuna ulaşılamadı (${baseUrl}): ${detail}.${dnsHint}`,
     );
   } finally {
     clearTimeout(timeout);

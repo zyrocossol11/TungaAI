@@ -8,4 +8,6 @@ coverage/
 !.env.example
 data/
 .local-config.json
+.update-config.json
+.deps-hash
 .playwright-cli/

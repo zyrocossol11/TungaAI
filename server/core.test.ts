@@ -20,7 +20,8 @@ import {
   stripMarkdownJsonFences,
   validateMatchingOutput,
 } from './matchingLogic';
-import { validateStrataBaseUrl } from './llmAdapter';
+import { maskUrl, validateStrataBaseUrl } from './llmAdapter';
+import { didDependenciesChange, validateGitRemoteUrl } from './updater';
 import { buildSeedStore, DEFAULT_RULES } from './seedData';
 
 test('maskTurkishName handles Turkish chars, whitespace, and newlines', () => {
@@ -179,15 +180,48 @@ test('buildUtf8BomCsv adds BOM and neutralizes formula injection', () => {
   assert.ok(csv.includes('"Normal; değer"'));
 });
 
-test('validateStrataBaseUrl accepts Tailscale IP and appends /v1', () => {
+test('validateStrataBaseUrl and maskUrl handle Tailscale MagicDNS and IPv4 cleanly', () => {
+  assert.equal(
+    validateStrataBaseUrl('https://strata-box.tail9a2b3c.ts.net'),
+    'https://strata-box.tail9a2b3c.ts.net/v1',
+  );
+  assert.equal(
+    validateStrataBaseUrl('http://strata-box.tail9a2b3c.ts.net:8080/v1/'),
+    'http://strata-box.tail9a2b3c.ts.net:8080/v1',
+  );
+  assert.equal(
+    validateStrataBaseUrl('strata-box.tail9a2b3c.ts.net:8080'),
+    'http://strata-box.tail9a2b3c.ts.net:8080/v1',
+  );
   assert.equal(
     validateStrataBaseUrl('http://100.110.24.8:8080'),
     'http://100.110.24.8:8080/v1',
   );
   assert.equal(
-    validateStrataBaseUrl('http://100.110.24.8:8080/v1/'),
-    'http://100.110.24.8:8080/v1',
+    maskUrl('https://strata-box.tail9a2b3c.ts.net/v1'),
+    'https://strata-box.••••.ts.net/v1',
+  );
+  assert.equal(
+    maskUrl('http://100.110.24.8:8080/v1'),
+    'http://100.110.x.x:8080/v1',
   );
   assert.throws(() => validateStrataBaseUrl('http://169.254.169.254/v1'));
-  assert.throws(() => validateStrataBaseUrl('ftp://100.110.24.8:8080/v1'));
+  assert.throws(() => validateStrataBaseUrl('ftp://strata-box.tail9a2b3c.ts.net:8080/v1'));
+});
+
+test('validateGitRemoteUrl enforces safe HTTPS repository URLs', () => {
+  assert.equal(
+    validateGitRemoteUrl('https://github.com/user/tunga-ai.git/'),
+    'https://github.com/user/tunga-ai.git',
+  );
+  assert.throws(() => validateGitRemoteUrl('http://github.com/user/tunga-ai.git'));
+  assert.throws(() => validateGitRemoteUrl('file:///tmp/repo'));
+  assert.throws(() => validateGitRemoteUrl('--upload-pack=evil'));
+  assert.throws(() => validateGitRemoteUrl('https://token@github.com/user/repo.git'));
+});
+
+test('didDependenciesChange skips npm install when only app code changes', () => {
+  assert.equal(didDependenciesChange(['src/App.tsx', 'server/llmAdapter.ts']), false);
+  assert.equal(didDependenciesChange(['src/App.tsx', 'package.json']), true);
+  assert.equal(didDependenciesChange(['package-lock.json']), true);
 });

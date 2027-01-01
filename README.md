@@ -11,10 +11,14 @@ KVKK uyumlu, yerel vektör motoru ve tek yönlü anonimleştirme (AR) ile çalı
    Ardından `start-mac.command` dosyasına çift tıklayın (veya terminalden `npm install && npm run build && NODE_ENV=production npm start` çalıştırın). Uygulama `http://localhost:3000` adresinde otomatik açılır.
 
 2. **Tailscale üzerinden Strata bağlantısını kaydedin:**
-   Sağ üstteki **Bağlantı Ayarları** penceresini açın, sunucu adresini (`http://100.x.y.z:8080/v1`) ve `sk-strata-...` anahtarınızı girip **Test Et & Modeli Bul** → **Bağlantıyı Kaydet** adımlarını tamamlayın. Ayarlar yalnızca bu Mac'te git dışındaki `.local-config.json` dosyasında tutulur; Strata etkinleştirildiğinde otomatik olarak buluta geri dönülmez.
+   Sağ üstteki **Bağlantı Ayarları** penceresini açın, sunucunun Tailscale MagicDNS adresini (`https://sunucu.tailxxxx.ts.net/v1` veya `http://sunucu.tailxxxx.ts.net:8080/v1`) ve `sk-strata-...` anahtarınızı girip **Test Et & Modeli Bul** → **Bağlantıyı Kaydet** adımlarını tamamlayın. Ayarlar yalnızca bu Mac'te git dışındaki `.local-config.json` dosyasında tutulur; Strata etkinleştirildiğinde otomatik olarak buluta geri dönülmez.
 
 3. **Gerçek CSV'yi yükleyip eşleştirin:**
    **Veri İçe Aktar & Kurallar** ekranından **Demo Öğrencilerini Temizle** düğmesine basın, Apple Numbers `.csv` veya `.xlsx` dosyanızı yükleyip sütunları eşleştirin ve **Eşleştirme Merkezi**'nden 1-thread sıralı eşleştirmeyi başlatın.
+
+## Otomatik Güncelleme
+
+`start-mac.command` her açılışta GitHub deposunda yeni sürüm olup olmadığını kontrol eder, yalnızca `package.json` değiştiyse `npm install` çalıştırır ve aksi halde saniyeler içinde güncelleyip başlar. Uygulama içinden **Bağlantı Ayarları → Güncelleme** sekmesiyle de tek tıkla **Şimdi Güncelle** yapabilirsiniz (yerel `data/store.json` ve `.local-config.json` dosyalarınız hiçbir zaman silinmez).
 
 ## Gizlilik Notları
 

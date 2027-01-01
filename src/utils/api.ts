@@ -190,4 +190,57 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ onlyDemo }),
     }),
+
+  getUpdateStatus: (fetchRemote = true) =>
+    apiFetch<UpdateStatusResponse>(`/api/update/status?fetch=${fetchRemote ? '1' : '0'}`),
+  saveUpdatePreferences: (prefs: {
+    autoCheckOnLaunch?: boolean;
+    autoApplyOnLaunch?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      preferences: { autoCheckOnLaunch: boolean; autoApplyOnLaunch: boolean };
+    }>('/api/update/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(prefs),
+    }),
+  connectUpdateRepo: (repoUrl: string) =>
+    apiFetch<{ ok: boolean; status: UpdateStatusResponse }>('/api/update/connect-repo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repoUrl }),
+    }),
+  applyUpdate: () =>
+    apiFetch<{
+      ok: boolean;
+      fromCommit: string;
+      toCommit: string;
+      depsInstalled: boolean;
+      rebuilt: boolean;
+      willRestart: boolean;
+      message: string;
+    }>('/api/update/apply', { method: 'POST' }),
 };
+
+export interface UpdateStatusResponse {
+  isGitRepo: boolean;
+  remoteUrl: string | null;
+  branch: string | null;
+  currentCommit: string | null;
+  currentMessage: string | null;
+  currentDate: string | null;
+  remoteCommit: string | null;
+  commitsBehind: number;
+  pendingChanges: Array<{ hash: string; message: string; date: string }>;
+  depsWillChange: boolean;
+  dirtyTrackedFiles: number;
+  updateAvailable: boolean;
+  checkedAt: string;
+  preferences: {
+    autoCheckOnLaunch: boolean;
+    autoApplyOnLaunch: boolean;
+  };
+  error?: string;
+}
+
