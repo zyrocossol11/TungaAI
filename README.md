@@ -1,11 +1,23 @@
-<div align="center">
+# Tunga AI — BİLSEM & Teknofest Proje Eşleştirme Platformu
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+KVKK uyumlu, yerel vektör motoru ve tek yönlü anonimleştirme (AR) ile çalışan BİLSEM / Teknofest / TÜBİTAK öğrenci proje takımı eşleştirme uygulaması.
 
-  <h1>Built with AI Studio</h2>
+## Mac'te Çalıştırma (3 Adım)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+1. **Projeyi indirin ve başlatıcıya izin verin (yalnızca ilk kez):**
+   ```bash
+   chmod +x start-mac.command
+   ```
+   Ardından `start-mac.command` dosyasına çift tıklayın (veya terminalden `npm install && npm run build && NODE_ENV=production npm start` çalıştırın). Uygulama `http://localhost:3000` adresinde otomatik açılır.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+2. **Tailscale üzerinden Strata bağlantısını kaydedin:**
+   Sağ üstteki **Bağlantı Ayarları** penceresini açın, sunucu adresini (`http://100.x.y.z:8080/v1`) ve `sk-strata-...` anahtarınızı girip **Test Et & Modeli Bul** → **Bağlantıyı Kaydet** adımlarını tamamlayın. Ayarlar yalnızca bu Mac'te git dışındaki `.local-config.json` dosyasında tutulur; Strata etkinleştirildiğinde otomatik olarak buluta geri dönülmez.
 
-</div>
+3. **Gerçek CSV'yi yükleyip eşleştirin:**
+   **Veri İçe Aktar & Kurallar** ekranından **Demo Öğrencilerini Temizle** düğmesine basın, Apple Numbers `.csv` veya `.xlsx` dosyanızı yükleyip sütunları eşleştirin ve **Eşleştirme Merkezi**'nden 1-thread sıralı eşleştirmeyi başlatın.
+
+## Gizlilik Notları
+
+- Tüm gerçek kimlikler, iletişim bilgileri ve takımlar yerel `./data/store.json` dosyasında tutulur.
+- `data/` ve `.local-config.json` dosyaları `.gitignore` içindedir.
+- Uzak Strata sunucusuna yalnızca rastgele `CAND_xxxx` kodları, temizlenmiş proje metinleri ve en ilgili 3–4 yönetmelik parçası gönderilir.

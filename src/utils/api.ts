@@ -1,0 +1,193 @@
+import type {
+  HardFilterRules,
+  HealthResponse,
+  MatchingJob,
+  PrivacyViewMode,
+  PublicSettingsResponse,
+  RegulationDoc,
+  StudentRecord,
+  TeamViewRecord,
+} from '../types';
+
+export interface StudentWithMask extends StudentRecord {
+  masked_name: string;
+}
+
+export interface UnmatchedStudentView {
+  id: string;
+  anon_id: string;
+  display_name: string;
+  masked_name: string;
+  real_name?: string;
+  grade_band: 'Ortaokul' | 'Lise';
+  track: 'Teknofest' | 'BİLSEM' | 'TÜBİTAK';
+  role_preferences: string[];
+  skills: string[];
+  weekly_hours: number;
+  institution_code: string;
+  institution_name?: string;
+}
+
+export interface BatchPreviewItem {
+  batch_index: number;
+  pool_label: string;
+  student_count: number;
+  grade_band: string;
+  track: string;
+  anon_ids: string[];
+  rag_titles: string[];
+  sanitized_preview_json: string;
+}
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await res.json() : null;
+  if (!res.ok) {
+    throw new Error(data?.error || `İstek başarısız (HTTP ${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () => apiFetch<HealthResponse>('/api/health'),
+  getSettings: () => apiFetch<PublicSettingsResponse>('/api/settings'),
+  testStrata: (baseUrl: string, apiKey: string) =>
+    apiFetch<{
+      ok: boolean;
+      baseUrl: string;
+      maskedUrl: string;
+      models: string[];
+      detectedModel: string;
+      maskedApiKey: string;
+      message: string;
+    }>('/api/settings/test-strata', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl, apiKey }),
+    }),
+  saveStrata: (baseUrl: string, model: string, apiKey: string) =>
+    apiFetch<{ ok: boolean }>('/api/settings/strata', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl, model, apiKey }),
+    }),
+  clearStrata: () =>
+    apiFetch<{ ok: boolean; mode: string; providerLabel: string }>(
+      '/api/settings/clear-strata',
+      { method: 'POST' },
+    ),
+
+  getStudents: () =>
+    apiFetch<{ students: StudentWithMask[]; demoCount: number }>('/api/students'),
+  createStudent: (payload: Record<string, unknown>) =>
+    apiFetch<{ student: StudentWithMask }>('/api/students', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateStudent: (id: string, payload: Record<string, unknown>) =>
+    apiFetch<{ student: StudentWithMask }>(`/api/students/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteStudent: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/students/${id}`, { method: 'DELETE' }),
+  uploadStudentDoc: (id: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return apiFetch<{ student: StudentWithMask; extractedLength: number; warnings: string[] }>(
+      `/api/students/${id}/document`,
+      { method: 'POST', body: fd },
+    );
+  },
+  importStudents: (rows: Array<Record<string, unknown>>) =>
+    apiFetch<{ ok: boolean; importedCount: number; totalPiiWarnings: number; totalStudents: number }>(
+      '/api/students/import',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rows }),
+      },
+    ),
+  getPayloadPreview: (id: string) =>
+    apiFetch<{
+      id: string;
+      masked_name: string;
+      private_vault: StudentRecord['private_vault'];
+      filter_payload: StudentRecord['filter_payload'];
+      vector_text_fields: StudentRecord['vector_text_fields'];
+      pii_warnings: string[];
+    }>(`/api/students/${id}/payload-preview`),
+
+  getRegulations: () =>
+    apiFetch<{ regulations: RegulationDoc[] }>('/api/regulations'),
+  addRegulationFile: (file: File, title: string, track: string) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('title', title);
+    fd.append('track', track);
+    return apiFetch<{ regulation: RegulationDoc }>('/api/regulations', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  addRegulationText: (title: string, track: string, text: string) =>
+    apiFetch<{ regulation: RegulationDoc }>('/api/regulations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, track, text }),
+    }),
+  deleteRegulation: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/regulations/${id}`, { method: 'DELETE' }),
+
+  getRules: () => apiFetch<{ rules: HardFilterRules }>('/api/rules'),
+  saveRules: (rules: HardFilterRules) =>
+    apiFetch<{ rules: HardFilterRules }>('/api/rules', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rules),
+    }),
+  resetRules: () =>
+    apiFetch<{ rules: HardFilterRules }>('/api/data/reset-rules', { method: 'POST' }),
+
+  getMatchingPreview: () =>
+    apiFetch<{
+      batches: BatchPreviewItem[];
+      provider: { mode: string; providerLabel: string; model: string | null };
+      queue: { activeJobId: string | null; queuedCount: number; concurrency: 1 };
+    }>('/api/matching/preview'),
+  runMatching: () =>
+    apiFetch<{ job: MatchingJob }>('/api/matching/run', { method: 'POST' }),
+  getJobs: () =>
+    apiFetch<{
+      jobs: MatchingJob[];
+      queue: { activeJobId: string | null; queuedCount: number; concurrency: 1 };
+    }>('/api/matching/jobs'),
+  getJob: (jobId: string) =>
+    apiFetch<{ job: MatchingJob }>(`/api/matching/jobs/${jobId}`),
+
+  getTeams: (view: PrivacyViewMode) =>
+    apiFetch<{
+      view: PrivacyViewMode;
+      teams: TeamViewRecord[];
+      unmatched: UnmatchedStudentView[];
+    }>(`/api/teams?view=${view}`),
+  patchTeam: (teamId: string, body: Record<string, unknown>) =>
+    apiFetch<{
+      ok: boolean;
+      teams: TeamViewRecord[];
+      unmatched: UnmatchedStudentView[];
+    }>(`/api/teams/${teamId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  clearStudents: (onlyDemo: boolean) =>
+    apiFetch<{ ok: boolean; remainingStudents: number }>('/api/data/clear-students', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ onlyDemo }),
+    }),
+};

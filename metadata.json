@@ -1,0 +1,6 @@
+{
+  "name": "TakımEşle — BİLSEM & Teknofest Eşleştirme",
+  "description": "KVKK uyumlu, yerel vektör ve otomatik anonimleştirme (AR) destekli BİLSEM, Teknofest ve TÜBİTAK öğrenci proje takımı eşleştirme platformu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
