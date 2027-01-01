@@ -9,6 +9,8 @@ import {
   ALL_ROLES,
   ALL_TRACKS,
   DEMO_DATASET_ID,
+  type ChatMessage,
+  type ChatSession,
   type EditProposal,
   type GradeBand,
   type HardFilterRules,
@@ -16,6 +18,8 @@ import {
   type PublicStaffUser,
   type RoleType,
   type StaffAccount,
+  type StaffRole,
+  type StoreSchema,
   type StudentRecord,
   type TeamMember,
   type TeamRecord,
@@ -24,6 +28,7 @@ import {
 } from './src/types';
 import {
   canUserAccessDataset,
+  clearAllSessions,
   createSession,
   deleteSession,
   deleteSessionsForUser,
@@ -53,6 +58,11 @@ import {
   previewMatchingBatches,
 } from './server/matchingQueue';
 import {
+  buildRoadmapDocument,
+  generateDocumentPdfBuffer,
+  sanitizePdfFilename,
+} from './server/pdfGenerator';
+import {
   generateAnonId,
   maskApiKey,
   maskTurkishName,
@@ -67,10 +77,12 @@ import {
   getOrAssignInstitutionCode,
   getStore,
   readLocalStrataConfig,
+  replaceStore,
   saveStore,
   STORE_PATH,
   writeLocalStrataConfig,
 } from './server/store';
+import { buildManualTeamRecord } from './server/teamBuilder';
 import { chunkRegulationText } from './server/vectorEngine';
 import {
   applyUpdate,
@@ -86,7 +98,7 @@ const isProduction = process.env.NODE_ENV === 'production';
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', false);
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -192,6 +204,17 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
     if (req.staffUser?.role !== 'admin') {
       return res.status(403).json({
         error: 'Bu işlem yalnızca yönetici (Admin) hesabı tarafından yapılabilir.',
+      });
+    }
+    next();
+  });
+}
+
+function requireStaffOrAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  requireAuth(req, res, () => {
+    if (req.staffUser?.role === 'student') {
+      return res.status(403).json({
+        error: 'Bu işlem yalnızca öğretmen, idari personel veya yönetici hesapları içindir.',
       });
     }
     next();
@@ -327,6 +350,9 @@ function buildTeamViews(
       id: t.id,
       job_id: t.job_id,
       team_name: t.team_name,
+      project_title: t.project_title,
+      project_purpose: t.project_purpose,
+      project_topic: t.project_topic,
       track: t.track,
       grade_band: t.grade_band,
       shared_vision_score: t.shared_vision_score,
@@ -348,8 +374,11 @@ function buildTeamViews(
     for (const id of t.member_ids) assignedSet.add(id);
   }
 
-  const unmatched = permittedStudents
-    .filter((s) => !assignedSet.has(s.id))
+  const unmatched =
+    user.role === 'student'
+      ? []
+      : permittedStudents
+          .filter((s) => !assignedSet.has(s.id))
     .map((s) => {
       const masked = maskTurkishName(s.private_vault.real_name);
       return {
@@ -553,17 +582,34 @@ app.get('/api/admin/staff', requireAdmin, (_req, res) => {
     })),
   ];
 
-  res.json({ staff, datasets });
+  const studentsSummary = store.students.map((s) => ({
+    id: s.id,
+    real_name: s.private_vault.real_name,
+    anon_id: s.filter_payload.anon_id,
+    grade_band: s.filter_payload.grade_band,
+    track: s.filter_payload.track,
+  }));
+
+  res.json({ staff, datasets, students: studentsSummary });
 });
 
 app.post('/api/admin/staff', requireAdmin, (req, res) => {
   const username = String(req.body?.username || '').trim();
   const displayName = String(req.body?.display_name || username).trim();
   const password = String(req.body?.password || '');
-  const allowAllFiles = Boolean(req.body?.allow_all_files);
-  const allowedFileIds = Array.isArray(req.body?.allowed_file_ids)
-    ? req.body.allowed_file_ids.map((x: unknown) => String(x))
-    : [];
+  const requestedRole = String(req.body?.role || 'client').trim();
+  const role: StaffRole = requestedRole === 'student' ? 'student' : 'client';
+  const linkedStudentId =
+    role === 'student' && req.body?.linked_student_id
+      ? String(req.body.linked_student_id).trim() || undefined
+      : undefined;
+  const allowAllFiles = role === 'student' ? false : Boolean(req.body?.allow_all_files);
+  const allowedFileIds =
+    role === 'student'
+      ? []
+      : Array.isArray(req.body?.allowed_file_ids)
+        ? req.body.allowed_file_ids.map((x: unknown) => String(x))
+        : [];
 
   if (username.length < 2 || username.length > 48) {
     return res.status(400).json({ error: 'Kullanıcı adı 2–48 karakter olmalıdır.' });
@@ -588,7 +634,8 @@ app.post('/api/admin/staff', requireAdmin, (req, res) => {
     id: `staff_${crypto.randomBytes(4).toString('hex')}`,
     username,
     display_name: displayName.slice(0, 80) || username,
-    role: 'client',
+    role,
+    linked_student_id: linkedStudentId,
     password_hash: hashPassword(password),
     allowed_file_ids: allowedFileIds,
     allow_all_files: allowAllFiles,
@@ -608,11 +655,21 @@ app.put('/api/admin/staff/:staffId', requireAdmin, (req, res) => {
   const store = getStore();
   const account = store.staff.find((s) => s.id === req.params.staffId);
   if (!account) {
-    return res.status(404).json({ error: 'Personel hesabı bulunamadı.' });
+    return res.status(404).json({ error: 'Hesap bulunamadı.' });
   }
 
   if (typeof req.body?.display_name === 'string' && req.body.display_name.trim()) {
     account.display_name = req.body.display_name.trim().slice(0, 80);
+  }
+  if (req.body?.role === 'student' || req.body?.role === 'client') {
+    account.role = req.body.role;
+    if (account.role === 'student') {
+      account.allow_all_files = false;
+      account.allowed_file_ids = [];
+    }
+  }
+  if (req.body?.linked_student_id !== undefined) {
+    account.linked_student_id = String(req.body.linked_student_id || '').trim() || undefined;
   }
   if (typeof req.body?.password === 'string' && req.body.password.length > 0) {
     if (req.body.password.length < 4) {
@@ -620,11 +677,13 @@ app.put('/api/admin/staff/:staffId', requireAdmin, (req, res) => {
     }
     account.password_hash = hashPassword(req.body.password);
   }
-  if (typeof req.body?.allow_all_files === 'boolean') {
-    account.allow_all_files = req.body.allow_all_files;
-  }
-  if (Array.isArray(req.body?.allowed_file_ids)) {
-    account.allowed_file_ids = req.body.allowed_file_ids.map((x: unknown) => String(x));
+  if (account.role !== 'student') {
+    if (typeof req.body?.allow_all_files === 'boolean') {
+      account.allow_all_files = req.body.allow_all_files;
+    }
+    if (Array.isArray(req.body?.allowed_file_ids)) {
+      account.allowed_file_ids = req.body.allowed_file_ids.map((x: unknown) => String(x));
+    }
   }
   account.updated_at = new Date().toISOString();
   saveStore(store);
@@ -726,6 +785,85 @@ app.get('/api/admin/backup-payload', requireAdmin, (_req, res) => {
     candidates,
     teams,
     presence,
+  });
+});
+
+// Full Encrypted Cross-Computer Workspace Vault (encrypted client-side with AES-256-GCM before Firestore upload)
+app.get('/api/sync/export-vault', requireAdmin, (_req, res) => {
+  const store = getStore();
+  res.json({
+    vaultPayload: {
+      version: store.version,
+      admin_username: store.admin_username,
+      admin_credential_hash: store.admin_credential_hash,
+      staff: store.staff,
+      students: store.students,
+      imported_files: store.imported_files,
+      regulations: store.regulations,
+      rules: store.rules,
+      teams: store.teams,
+      unmatched_student_ids: store.unmatched_student_ids,
+      institution_codes: store.institution_codes,
+      chat_sessions: store.chat_sessions,
+      generated_docs: store.generated_docs,
+      jobs: [],
+    },
+    summaryHint: `${store.students.length} öğrenci · ${store.teams.length} takım · ${store.staff.length} hesap`,
+  });
+});
+
+app.post('/api/sync/restore-vault', (req: AuthedRequest, res) => {
+  const store = getStore();
+  const envAdmin = getEnvAdminConfig();
+  const hasClaimedAdmin = Boolean(store.admin_credential_hash && store.admin_username);
+  const needsSetup = !envAdmin && !hasClaimedAdmin;
+
+  // Allow restore either during initial setup on a fresh computer OR by an authenticated Admin
+  if (!needsSetup) {
+    const token = extractBearerToken(req);
+    const session = getSessionByToken(token);
+    const user = session ? resolveUserFromId(session.userId) : null;
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({
+        error: 'Mevcut çalışma alanının üzerine geri yükleme yalnızca yönetici tarafından yapılabilir.',
+      });
+    }
+  }
+
+  const candidate = req.body?.vaultPayload as Partial<StoreSchema> | undefined;
+  if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.students)) {
+    return res.status(400).json({ error: 'Geçersiz veya bozuk yedek paketi.' });
+  }
+
+  const restored = replaceStore({
+    version: Number(candidate.version) || 1,
+    students: candidate.students,
+    imported_files: Array.isArray(candidate.imported_files) ? candidate.imported_files : [],
+    regulations: Array.isArray(candidate.regulations) ? candidate.regulations : store.regulations,
+    rules: candidate.rules || store.rules,
+    teams: Array.isArray(candidate.teams) ? candidate.teams : [],
+    unmatched_student_ids: Array.isArray(candidate.unmatched_student_ids)
+      ? candidate.unmatched_student_ids
+      : [],
+    jobs: [],
+    institution_codes: candidate.institution_codes || {},
+    staff: Array.isArray(candidate.staff) ? candidate.staff : [],
+    chat_sessions: Array.isArray(candidate.chat_sessions) ? candidate.chat_sessions : [],
+    generated_docs: Array.isArray(candidate.generated_docs) ? candidate.generated_docs : [],
+    admin_username: candidate.admin_username,
+    admin_credential_hash: candidate.admin_credential_hash,
+  });
+
+  clearAllSessions();
+
+  res.json({
+    ok: true,
+    restoredAdminUsername: restored.admin_username || envAdmin?.username || 'Admin',
+    counts: {
+      students: restored.students.length,
+      teams: restored.teams.length,
+      staff: restored.staff.length,
+    },
   });
 });
 
@@ -991,7 +1129,7 @@ app.delete('/api/students/imports/:importId', requireAdmin, (req, res) => {
   });
 });
 
-app.post('/api/students', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/students', requireStaffOrAdmin, (req: AuthedRequest, res) => {
   try {
     const body = req.body || {};
     const realName = String(body.real_name || '').replace(/\s+/g, ' ').trim();
@@ -1231,7 +1369,7 @@ app.delete('/api/students/:id/document', requireAuth, (req: AuthedRequest, res) 
   res.json({ student: formatStudentForClient(student) });
 });
 
-app.post('/api/students/import', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/students/import', requireStaffOrAdmin, (req: AuthedRequest, res) => {
   try {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     if (rows.length === 0) {
@@ -1453,7 +1591,7 @@ app.put('/api/rules', requireAdmin, (req, res) => {
 // Matching Engine (Sequential 1-Thread Queue)
 // ------------------------------------------------------------------
 
-app.get('/api/matching/preview', requireAuth, (_req, res) => {
+app.get('/api/matching/preview', requireStaffOrAdmin, (_req, res) => {
   res.json({
     batches: previewMatchingBatches(),
     provider: getActiveProvider(),
@@ -1461,7 +1599,7 @@ app.get('/api/matching/preview', requireAuth, (_req, res) => {
   });
 });
 
-app.post('/api/matching/run', requireAuth, (_req, res) => {
+app.post('/api/matching/run', requireStaffOrAdmin, (_req, res) => {
   try {
     const job = enqueueMatchingJob();
     res.status(202).json({ job });
@@ -1470,7 +1608,7 @@ app.post('/api/matching/run', requireAuth, (_req, res) => {
   }
 });
 
-app.get('/api/matching/jobs', requireAuth, (_req, res) => {
+app.get('/api/matching/jobs', requireStaffOrAdmin, (_req, res) => {
   const store = getStore();
   res.json({ jobs: store.jobs, queue: getQueueStatus() });
 });
@@ -1496,7 +1634,44 @@ app.get('/api/teams', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-app.patch('/api/teams/:teamId', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/teams/manual', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser!;
+    const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+    const body = req.body || {};
+
+    const { team, autoPickedCount } = buildManualTeamRecord({
+      store,
+      permittedStudents,
+      input: {
+        team_name: typeof body.team_name === 'string' ? body.team_name : undefined,
+        member_ids: Array.isArray(body.member_ids) ? body.member_ids : undefined,
+        roles: body.roles && typeof body.roles === 'object' ? body.roles : undefined,
+        project_title: typeof body.project_title === 'string' ? body.project_title : undefined,
+        project_purpose: typeof body.project_purpose === 'string' ? body.project_purpose : undefined,
+        project_topic: typeof body.project_topic === 'string' ? body.project_topic : undefined,
+        track: body.track ? sanitizeTrack(body.track) : undefined,
+        grade_band: body.grade_band ? sanitizeGradeBand(body.grade_band) : undefined,
+        auto_approve: Boolean(body.auto_approve),
+      },
+    });
+
+    saveStore(store);
+    const viewMode: PrivacyViewMode =
+      body.view === 'anon' || body.view === 'local' ? body.view : 'masked';
+    res.status(201).json({
+      ok: true,
+      createdTeamId: team.id,
+      autoPickedCount,
+      ...buildTeamViews(viewMode, user),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Takım oluşturulamadı.' });
+  }
+});
+
+app.patch('/api/teams/:teamId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
   const store = getStore();
   const user = req.staffUser!;
   const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
@@ -1550,6 +1725,20 @@ app.patch('/api/teams/:teamId', requireAuth, (req: AuthedRequest, res) => {
       team.team_name = name;
       team.updated_at = now;
     }
+  } else if (action === 'update_project') {
+    if (typeof req.body?.team_name === 'string' && req.body.team_name.trim()) {
+      team.team_name = req.body.team_name.trim().slice(0, 120);
+    }
+    if (typeof req.body?.project_title === 'string') {
+      team.project_title = req.body.project_title.trim().slice(0, 180);
+    }
+    if (typeof req.body?.project_purpose === 'string') {
+      team.project_purpose = req.body.project_purpose.trim().slice(0, 800);
+    }
+    if (typeof req.body?.project_topic === 'string') {
+      team.project_topic = req.body.project_topic.trim().slice(0, 300);
+    }
+    team.updated_at = now;
   } else {
     return res.status(400).json({ error: 'Desteklenmeyen takım işlemi.' });
   }
@@ -1560,7 +1749,7 @@ app.patch('/api/teams/:teamId', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true, ...buildTeamViews(viewMode, user) });
 });
 
-app.post('/api/teams/:teamId/roadmap', requireAuth, async (req: AuthedRequest, res) => {
+app.post('/api/teams/:teamId/roadmap', requireStaffOrAdmin, async (req: AuthedRequest, res) => {
   try {
     const store = getStore();
     const user = req.staffUser!;
@@ -1577,8 +1766,8 @@ app.post('/api/teams/:teamId/roadmap', requireAuth, async (req: AuthedRequest, r
       });
     }
 
-    const competitionName = String(req.body?.competition_name || team.track).trim();
-    const category = String(req.body?.category || team.grade_band).trim();
+    const competitionName = String(req.body?.competition_name || team.roadmap?.competition_name || team.track).trim();
+    const category = String(req.body?.category || team.roadmap?.category || team.grade_band).trim();
     const customNotes = String(req.body?.custom_notes || '').trim();
 
     const studentsById = new Map(store.students.map((s) => [s.id, s]));
@@ -1601,6 +1790,35 @@ app.post('/api/teams/:teamId/roadmap', requireAuth, async (req: AuthedRequest, r
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Yol haritası oluşturulamadı.',
     });
+  }
+});
+
+app.get('/api/teams/:teamId/roadmap/pdf', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser!;
+    const viewParam = String(req.query.view || 'masked');
+    const viewMode: PrivacyViewMode =
+      viewParam === 'anon' || viewParam === 'local' ? viewParam : 'masked';
+    const { teams } = buildTeamViews(viewMode, user);
+    const teamView = teams.find((t) => t.id === req.params.teamId);
+    if (!teamView) {
+      return res.status(404).json({ error: 'Takım bulunamadı veya erişim yetkiniz yok.' });
+    }
+    if (!teamView.roadmap) {
+      return res.status(400).json({ error: 'Bu takım için henüz oluşturulmuş yol haritası yok.' });
+    }
+
+    const docRecord = buildRoadmapDocument(teamView, teamView.roadmap, user.id);
+    const pdfBuffer = await generateDocumentPdfBuffer(docRecord);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${sanitizePdfFilename(docRecord.file_name)}"`,
+    );
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'PDF oluşturulamadı.' });
   }
 });
 
@@ -1723,8 +1941,103 @@ app.get('/api/teams/export', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ------------------------------------------------------------------
-// Direct AI Assistant (RBAC-scoped Context + Proposal Popup + Undo)
+// Direct AI Assistant (Per-Account Chat History + Proposal Popup + PDF)
 // ------------------------------------------------------------------
+
+function createWelcomeMessage(user: PublicStaffUser, studentCount: number, teamCount: number): ChatMessage {
+  const scopeText =
+    user.role === 'student'
+      ? `kayıtlı olduğunuz ${teamCount} takımı inceleyebilir, projeniz ve rapor şablonlarınız hakkında rehberlik ve PDF çıktı alabilirsiniz.`
+      : `erişim izniniz olan ${studentCount} öğrenci ve ${teamCount} takımı inceleyip proje, rol veya yol haritası düzenleme önerileri ile PDF raporlar hazırlayabilirim. Ham öğrenci kayıtları ise güvenlik gereği kilitlidir.`;
+  return {
+    id: `welcome_${crypto.randomBytes(3).toString('hex')}`,
+    role: 'assistant',
+    content: `Merhaba ${user.display_name}! Ben Tunga AI Asistan. Normal bir sohbet asistanı olarak her konuda destek olabilirim; ayrıca ${scopeText}`,
+    created_at: new Date().toISOString(),
+  };
+}
+
+app.get('/api/assistant/sessions', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.staffUser!;
+  const sessionsList = store.chat_sessions
+    .filter((s) => s.user_id === user.id)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  res.json({ sessions: sessionsList });
+});
+
+app.post('/api/assistant/sessions', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.staffUser!;
+  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+  const now = new Date().toISOString();
+  const title = String(req.body?.title || 'Yeni Sohbet').trim().slice(0, 80) || 'Yeni Sohbet';
+
+  const newSession: ChatSession = {
+    id: `chat_${crypto.randomBytes(5).toString('hex')}`,
+    user_id: user.id,
+    title,
+    created_at: now,
+    updated_at: now,
+    messages: [createWelcomeMessage(user, permittedStudents.length, permittedTeams.length)],
+  };
+
+  store.chat_sessions.unshift(newSession);
+  // Keep per-user sessions bounded to latest 30
+  const userSessions = store.chat_sessions.filter((s) => s.user_id === user.id);
+  if (userSessions.length > 30) {
+    const keepIds = new Set(userSessions.slice(0, 30).map((s) => s.id));
+    store.chat_sessions = store.chat_sessions.filter(
+      (s) => s.user_id !== user.id || keepIds.has(s.id),
+    );
+  }
+  saveStore(store);
+  res.status(201).json({ session: newSession });
+});
+
+app.delete('/api/assistant/sessions/:sessionId', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.staffUser!;
+  const target = store.chat_sessions.find((s) => s.id === req.params.sessionId);
+  if (!target) return res.status(404).json({ error: 'Sohbet bulunamadı.' });
+  if (target.user_id !== user.id) {
+    return res.status(403).json({ error: 'Bu sohbet geçmişini silme yetkiniz yok.' });
+  }
+  store.chat_sessions = store.chat_sessions.filter((s) => s.id !== req.params.sessionId);
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/assistant/proposal-status', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.staffUser!;
+  const sessionId = String(req.body?.session_id || '');
+  const messageId = String(req.body?.message_id || '');
+  const status = req.body?.status as ChatMessage['proposal_status'];
+  const systemNote = typeof req.body?.system_note === 'string' ? req.body.system_note.trim() : '';
+
+  const session = store.chat_sessions.find(
+    (s) => s.id === sessionId && s.user_id === user.id,
+  );
+  if (session) {
+    const msg = session.messages.find((m) => m.id === messageId);
+    if (msg && status) {
+      msg.proposal_status = status;
+    }
+    if (systemNote) {
+      session.messages.push({
+        id: `sys_${crypto.randomBytes(4).toString('hex')}`,
+        role: 'assistant',
+        content: systemNote,
+        created_at: new Date().toISOString(),
+      });
+    }
+    session.updated_at = new Date().toISOString();
+    saveStore(store);
+  }
+  res.json({ ok: true, session: session || null });
+});
 
 app.post('/api/assistant/chat', requireAuth, async (req: AuthedRequest, res) => {
   try {
@@ -1732,6 +2045,7 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthedRequest, res) => 
     if (!message) {
       return res.status(400).json({ error: 'Mesaj boş olamaz.' });
     }
+    const sessionId = typeof req.body?.session_id === 'string' ? req.body.session_id.trim() : '';
     const history = Array.isArray(req.body?.history)
       ? req.body.history
           .filter((h: unknown) => h && typeof h === 'object')
@@ -1763,7 +2077,76 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthedRequest, res) => 
       rules: store.rules,
     });
 
-    res.json(result);
+    let docRef = null;
+    if (result.document) {
+      store.generated_docs.unshift(result.document);
+      if (store.generated_docs.length > 80) {
+        store.generated_docs = store.generated_docs.slice(0, 80);
+      }
+      docRef = {
+        id: result.document.id,
+        title: result.document.title,
+        file_name: result.document.file_name,
+        doc_type: result.document.doc_type,
+        team_id: result.document.team_id,
+        created_at: result.document.created_at,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const userMsg: ChatMessage = {
+      id: `u_${crypto.randomBytes(4).toString('hex')}`,
+      role: 'user',
+      content: message,
+      created_at: now,
+    };
+    const assistantMsg: ChatMessage = {
+      id: `a_${crypto.randomBytes(4).toString('hex')}`,
+      role: 'assistant',
+      content: result.reply,
+      created_at: new Date().toISOString(),
+      proposal: result.proposal,
+      proposal_status: result.proposal ? 'pending' : undefined,
+      document_ref: docRef,
+    };
+
+    let activeSession = sessionId
+      ? store.chat_sessions.find((s) => s.id === sessionId && s.user_id === user.id)
+      : undefined;
+
+    if (!activeSession) {
+      activeSession = {
+        id: `chat_${crypto.randomBytes(5).toString('hex')}`,
+        user_id: user.id,
+        title: message.slice(0, 52),
+        created_at: now,
+        updated_at: now,
+        messages: [
+          createWelcomeMessage(user, permittedStudents.length, permittedTeams.length),
+          userMsg,
+          assistantMsg,
+        ],
+      };
+      store.chat_sessions.unshift(activeSession);
+    } else {
+      if (activeSession.title === 'Yeni Sohbet') {
+        activeSession.title = message.slice(0, 52);
+      }
+      activeSession.messages.push(userMsg, assistantMsg);
+      activeSession.updated_at = new Date().toISOString();
+    }
+
+    saveStore(store);
+
+    res.json({
+      reply: result.reply,
+      proposal: result.proposal,
+      document_ref: docRef,
+      provider: result.provider,
+      session: activeSession,
+      userMessageId: userMsg.id,
+      assistantMessageId: assistantMsg.id,
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Asistan yanıt üretemedi.',
@@ -1771,55 +2154,123 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthedRequest, res) => 
   }
 });
 
-app.post('/api/assistant/apply', requireAuth, (req: AuthedRequest, res) => {
-  const proposal = req.body?.proposal as EditProposal | undefined;
-  if (!proposal || typeof proposal !== 'object') {
-    return res.status(400).json({ error: 'Uygulanacak öneri bulunamadı.' });
+app.get('/api/documents/:docId/pdf', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser!;
+    const docRecord = store.generated_docs.find((d) => d.id === req.params.docId);
+    if (!docRecord) {
+      return res.status(404).json({ error: 'PDF belgesi bulunamadı.' });
+    }
+    if (docRecord.user_id !== user.id && user.role !== 'admin') {
+      return res.status(403).json({ error: 'Bu belgeyi indirme yetkiniz yok.' });
+    }
+
+    const pdfBuffer = await generateDocumentPdfBuffer(docRecord);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${sanitizePdfFilename(docRecord.file_name)}"`,
+    );
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'PDF dosyası oluşturulamadı.' });
   }
-
-  const store = getStore();
-  const user = req.staffUser!;
-  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
-  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
-  const previousUnmatchedIds = [...store.unmatched_student_ids];
-
-  const applied = applyEditProposal(
-    store,
-    proposal,
-    new Set(permittedTeams.map((t) => t.id)),
-    new Set(permittedStudents.map((s) => s.id)),
-  );
-
-  if (!applied.ok || !applied.previousTeamSnapshot || !applied.team) {
-    return res.status(400).json({ error: applied.error || 'Değişiklik uygulanamadı.' });
-  }
-
-  const undoId = `undo_${crypto.randomBytes(5).toString('hex')}`;
-  undoEntries.set(undoId, {
-    id: undoId,
-    userId: user.id,
-    teamId: applied.team.id,
-    previousTeamSnapshot: applied.previousTeamSnapshot,
-    previousUnmatchedIds,
-    createdAt: Date.now(),
-  });
-  // Keep undo stack bounded
-  if (undoEntries.size > 30) {
-    const oldestKey = undoEntries.keys().next().value;
-    if (oldestKey) undoEntries.delete(oldestKey);
-  }
-
-  saveStore(store);
-  const viewMode: PrivacyViewMode =
-    req.body?.view === 'anon' || req.body?.view === 'local' ? req.body.view : 'masked';
-  res.json({
-    ok: true,
-    undoId,
-    ...buildTeamViews(viewMode, user),
-  });
 });
 
-app.post('/api/assistant/undo', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/assistant/apply', requireStaffOrAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const proposal = req.body?.proposal as EditProposal | undefined;
+    if (!proposal || typeof proposal !== 'object') {
+      return res.status(400).json({ error: 'Uygulanacak öneri bulunamadı.' });
+    }
+
+    const store = getStore();
+    const user = req.staffUser!;
+    const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+    const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+    const previousUnmatchedIds = [...store.unmatched_student_ids];
+
+    const applied = applyEditProposal(
+      store,
+      proposal,
+      new Set(permittedTeams.map((t) => t.id)),
+      new Set(permittedStudents.map((s) => s.id)),
+      user.role,
+    );
+
+    if (!applied.ok || !applied.previousTeamSnapshot || !applied.team) {
+      return res.status(400).json({ error: applied.error || 'Değişiklik uygulanamadı.' });
+    }
+
+    let roadmapRegenerated = false;
+    if (applied.shouldRegenerateRoadmap && applied.team.status === 'approved') {
+      const studentsById = new Map(store.students.map((s) => [s.id, s]));
+      const roadmap = await generateTeamRoadmap({
+        team: applied.team,
+        studentsById,
+        competitionName:
+          applied.competitionNameOverride ||
+          applied.team.roadmap?.competition_name ||
+          applied.team.track,
+        category: applied.team.roadmap?.category || applied.team.grade_band,
+        customNotes: applied.customNotesOverride,
+      });
+      applied.team.roadmap = roadmap;
+      applied.team.updated_at = new Date().toISOString();
+      roadmapRegenerated = true;
+    }
+
+    const undoId = `undo_${crypto.randomBytes(5).toString('hex')}`;
+    undoEntries.set(undoId, {
+      id: undoId,
+      userId: user.id,
+      teamId: applied.team.id,
+      previousTeamSnapshot: applied.previousTeamSnapshot,
+      previousUnmatchedIds,
+      createdAt: Date.now(),
+    });
+    if (undoEntries.size > 30) {
+      const oldestKey = undoEntries.keys().next().value;
+      if (oldestKey) undoEntries.delete(oldestKey);
+    }
+
+    const sessionId = typeof req.body?.session_id === 'string' ? req.body.session_id : '';
+    const messageId = typeof req.body?.message_id === 'string' ? req.body.message_id : '';
+    if (sessionId) {
+      const session = store.chat_sessions.find(
+        (s) => s.id === sessionId && s.user_id === user.id,
+      );
+      if (session) {
+        const msg = session.messages.find((m) => m.id === messageId);
+        if (msg) msg.proposal_status = 'accepted';
+        session.messages.push({
+          id: `sys_${crypto.randomBytes(4).toString('hex')}`,
+          role: 'assistant',
+          content: roadmapRegenerated
+            ? `Değişiklik uygulandı ve yol haritası yeni proje bilgilerine göre güncellendi: ${proposal.summary}`
+            : `Değişiklik uygulandı: ${proposal.summary}`,
+          created_at: new Date().toISOString(),
+        });
+        session.updated_at = new Date().toISOString();
+      }
+    }
+
+    saveStore(store);
+    const viewMode: PrivacyViewMode =
+      req.body?.view === 'anon' || req.body?.view === 'local' ? req.body.view : 'masked';
+    res.json({
+      ok: true,
+      undoId,
+      roadmapRegenerated,
+      ...buildTeamViews(viewMode, user),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Değişiklik uygulanamadı.' });
+  }
+});
+
+app.post('/api/assistant/undo', requireStaffOrAdmin, (req: AuthedRequest, res) => {
   const undoId = String(req.body?.undoId || '').trim();
   const entry = undoEntries.get(undoId);
   if (!entry) {

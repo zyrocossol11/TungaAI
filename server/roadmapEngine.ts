@@ -80,12 +80,13 @@ async function lookupCompetitionFormatFromWeb(
   try {
     const ai = new GoogleGenAI({
       apiKey: geminiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: { timeout: 12000, headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: `Aşağıdaki yarışma veya konferansın güncel resmi başvuru / ön değerlendirme raporu formatını web üzerinden araştır ve Türkçe özetle.
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-helium',
+        input: `Aşağıdaki yarışma veya konferansın güncel resmi başvuru / ön değerlendirme raporu formatını web üzerinden araştır ve Türkçe özetle.
 Yarışma/Konferans: ${cleanName}
 Kategori/Alan: ${cleanCategory}
 
@@ -94,9 +95,13 @@ Lütfen şunları net maddeler halinde özetle:
 2. Zorunlu bölüm başlıkları
 3. Değerlendirme kriterleri ve puan ağırlıkları (varsa)
 4. Diskalifiye veya sık yapılan kritik hata kuralları`,
-      tools: [{ type: 'google_search' }],
-      store: false,
-    });
+        tools: [{ type: 'google_search' }],
+        store: false,
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Web format araması zaman aşımına uğradı')), 12500),
+      ),
+    ]);
 
     const sources: WebSourceRef[] = [];
     const seenUrls = new Set<string>();
@@ -104,6 +109,8 @@ Lütfen şunları net maddeler halinde özetle:
       output_text?: string;
       outputs?: Array<{
         type?: string;
+        text?: string;
+        content?: string;
         annotations?: Array<{ type?: string; title?: string; url?: string }>;
         grounding_chunks?: Array<{ web?: { title?: string; uri?: string } }>;
       }>;
@@ -121,7 +128,10 @@ Lütfen şunları net maddeler halinde özetle:
       });
     };
 
+    const textParts: string[] = [];
     for (const out of rawAny.outputs || []) {
+      if (typeof out.text === 'string' && out.text.trim()) textParts.push(out.text.trim());
+      else if (typeof out.content === 'string' && out.content.trim()) textParts.push(out.content.trim());
       for (const ann of out.annotations || []) {
         if (ann.url) collectSource(ann.title, ann.url);
       }
@@ -133,7 +143,7 @@ Lütfen şunları net maddeler halinde özetle:
       if (chunk.web?.uri) collectSource(chunk.web.title, chunk.web.uri);
     }
 
-    const notes = String(rawAny.output_text || '').trim();
+    const notes = String(rawAny.output_text || textParts.join('\n') || '').trim();
     return {
       notes: notes.slice(0, 4500),
       sources: sources.slice(0, 8),
@@ -218,12 +228,20 @@ export function buildFallbackRoadmap(params: {
     ],
   }));
 
+  const projectContextLine = [
+    team.project_title ? `Proje Başlığı: ${team.project_title}` : '',
+    team.project_topic ? `Konu: ${team.project_topic}` : '',
+    team.project_purpose ? `Amaç: ${team.project_purpose}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return {
     competition_name: cleanName,
     category: cleanCategory,
     summary:
       webNotes.slice(0, 420) ||
-      `${team.team_name} takımı için ${cleanName} (${cleanCategory}) sürecine uyumlu aşamalı yol haritası ve ön değerlendirme şablonu.`,
+      `${team.project_title || team.team_name} için ${cleanName} (${cleanCategory}) sürecine uyumlu aşamalı yol haritası ve ön değerlendirme şablonu.${projectContextLine ? ` (${projectContextLine})` : ''}`,
     generated_at: new Date().toISOString(),
     provider_used: providerUsed,
     web_grounded: webGrounded,
@@ -281,14 +299,14 @@ export function buildFallbackRoadmap(params: {
         section: '1. Proje Başlığı ve Özet',
         limit_note: 'Kısa ve net (150–250 kelime önerilir)',
         guidance: 'Sorunu, yöntemi, yenilikçi yönü ve beklenen etkiyi tek paragrafta özetleyin.',
-        starter_text: `${team.team_name} projesi, [hedef kitle] için [temel problem] sorununa [yöntem] ile yenilikçi bir çözüm sunmaktadır.`,
+        starter_text: `${team.project_title || team.team_name} projesi, ${team.project_topic ? `${team.project_topic} alanında` : '[hedef kitle] için'} ${team.project_purpose || '[temel problem] sorununa yenilikçi bir çözüm'} sunmaktadır.`,
         checklist: ['Hedef kitle net mi?', 'Somut amaç ve ölçülebilir sonuç var mı?', 'Anahtar kelimeler eklendi mi?'],
       },
       {
         section: '2. Problem Tanımı ve Amaç',
         limit_note: '0.5–1 sayfa',
         guidance: 'Gözlem, veri veya güvenilir kaynaklara dayanarak problemin önemini açıklayın.',
-        starter_text: 'Mevcut yaklaşımlarda karşılaşılan başlıca kısıtlar şunlardır: ... Projemizin temel amacı: ...',
+        starter_text: `Konu odağı (${team.project_topic || cleanCategory}) çerçevesinde mevcut kısıtlar şunlardır: ... Projemizin temel amacı: ${team.project_purpose || '...'}`,
         checklist: ['Benzer çalışmalar incelendi mi?', 'Kaynak atfı yapıldı mı?'],
       },
       {
@@ -347,10 +365,17 @@ export async function generateTeamRoadmap(params: {
 
   const safeNotes = scrubPII(String(params.customNotes || '')).cleaned.slice(0, 600);
 
+  const safeTitle = scrubPII(String(params.team.project_title || '')).cleaned.slice(0, 180);
+  const safePurpose = scrubPII(String(params.team.project_purpose || '')).cleaned.slice(0, 400);
+  const safeTopic = scrubPII(String(params.team.project_topic || '')).cleaned.slice(0, 260);
+
   const prompt = `Sen deneyimli bir proje danışman öğretmenisin. Onaylanmış bir öğrenci takımı için **${cleanName} (${cleanCategory})** yarışması/konferansına özel detaylı, uygulanabilir ve öğretmen/öğrenci dostu bir **yol haritası**, **her öğrencinin sırasıyla ne yapacağı ve ne araştıracağı** listesi ve **formatına uygun ön değerlendirme şablonu** hazırla.
 
 TAKIM (ANONİM):
 - Takım Adı: ${params.team.team_name}
+${safeTitle ? `- Proje Başlığı: ${safeTitle}` : ''}
+${safeTopic ? `- Proje Konusu: ${safeTopic}` : ''}
+${safePurpose ? `- Proje Amacı: ${safePurpose}` : ''}
 - Kademe: ${params.team.grade_band}
 - Uyum Puanı: %${params.team.shared_vision_score}
 - Eşleştirme Gerekçesi: ${scrubPII(params.team.rationale).cleaned.slice(0, 500)}
@@ -432,17 +457,31 @@ Beklenen JSON yapısı:
     } else if (process.env.GEMINI_API_KEY?.trim()) {
       const ai = new GoogleGenAI({
         apiKey: process.env.GEMINI_API_KEY.trim(),
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        httpOptions: { timeout: 20000, headers: { 'User-Agent': 'aistudio-build' } },
       });
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction:
-          'Sen Türkçe yanıt veren uzman bir yarışma ve proje danışmanısın. Yalnızca istenen JSON yapısını üret.',
-        input: prompt,
-        store: false,
-        generation_config: { thinking_level: 'low' },
-      });
-      rawText = interaction.output_text?.trim() || '';
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction:
+            'Sen Türkçe yanıt veren uzman bir yarışma ve proje danışmanısın. Yalnızca istenen JSON yapısını üret.',
+          input: prompt,
+          store: false,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Yol haritası yanıt süresi aşıldı')), 20500),
+        ),
+      ]);
+      const rawObj = interaction as unknown as {
+        output_text?: string;
+        outputs?: Array<{ text?: string; content?: string }>;
+      };
+      rawText =
+        rawObj.output_text?.trim() ||
+        (rawObj.outputs || [])
+          .map((o) => o?.text || o?.content || '')
+          .filter(Boolean)
+          .join('\n')
+          .trim();
       providerUsed = 'Gemini (Önizleme)';
     }
   } catch (err) {

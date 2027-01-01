@@ -55,6 +55,8 @@ export function getStore(): StoreSchema {
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       institution_codes: parsed.institution_codes || {},
       staff: Array.isArray(parsed.staff) ? parsed.staff : [],
+      chat_sessions: Array.isArray(parsed.chat_sessions) ? parsed.chat_sessions : [],
+      generated_docs: Array.isArray(parsed.generated_docs) ? parsed.generated_docs : [],
       admin_username: typeof parsed.admin_username === 'string' ? parsed.admin_username : undefined,
       admin_credential_hash:
         typeof parsed.admin_credential_hash === 'string' ? parsed.admin_credential_hash : undefined,
@@ -77,6 +79,32 @@ export function getStore(): StoreSchema {
 export function saveStore(store: StoreSchema): void {
   cachedStore = store;
   atomicWriteJson(STORE_PATH, store);
+}
+
+export function replaceStore(nextStore: StoreSchema): StoreSchema {
+  const normalized: StoreSchema = {
+    version: nextStore.version || 1,
+    students: Array.isArray(nextStore.students) ? nextStore.students : [],
+    imported_files: Array.isArray(nextStore.imported_files) ? nextStore.imported_files : [],
+    regulations: Array.isArray(nextStore.regulations) ? nextStore.regulations : [],
+    rules: { ...DEFAULT_RULES, ...(nextStore.rules || {}) },
+    teams: Array.isArray(nextStore.teams) ? nextStore.teams : [],
+    unmatched_student_ids: Array.isArray(nextStore.unmatched_student_ids)
+      ? nextStore.unmatched_student_ids
+      : [],
+    jobs: Array.isArray(nextStore.jobs) ? nextStore.jobs : [],
+    institution_codes: nextStore.institution_codes || {},
+    staff: Array.isArray(nextStore.staff) ? nextStore.staff : [],
+    chat_sessions: Array.isArray(nextStore.chat_sessions) ? nextStore.chat_sessions : [],
+    generated_docs: Array.isArray(nextStore.generated_docs) ? nextStore.generated_docs : [],
+    admin_username: typeof nextStore.admin_username === 'string' ? nextStore.admin_username : undefined,
+    admin_credential_hash:
+      typeof nextStore.admin_credential_hash === 'string'
+        ? nextStore.admin_credential_hash
+        : undefined,
+  };
+  saveStore(normalized);
+  return normalized;
 }
 
 export function getOrAssignInstitutionCode(store: StoreSchema, institutionName: string): string {

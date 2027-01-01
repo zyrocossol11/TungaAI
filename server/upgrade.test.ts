@@ -10,6 +10,8 @@ import {
 } from './auth';
 import { sanitizeCompetitionQuery } from './roadmapEngine';
 import { applyEditProposal } from './assistantEngine';
+import { buildManualTeamRecord } from './teamBuilder';
+import { generateDocumentPdfBuffer } from './pdfGenerator';
 import { buildSeedStore } from './seedData';
 import { DEMO_DATASET_ID, type EditProposal, type TeamRecord } from '../src/types';
 
@@ -106,16 +108,22 @@ test('filterStudentsByAccess and filterTeamsByAccess enforce per-file RBAC', () 
   ];
 
   const clientOnlyA = {
+    username: 'teacher_a',
+    display_name: 'Öğretmen A',
     role: 'client' as const,
     allow_all_files: false,
     allowed_file_ids: ['imp_a'],
   };
   const clientAll = {
+    username: 'teacher_all',
+    display_name: 'Öğretmen Tümü',
     role: 'client' as const,
     allow_all_files: true,
     allowed_file_ids: [],
   };
   const clientDemo = {
+    username: 'teacher_demo',
+    display_name: 'Öğretmen Demo',
     role: 'client' as const,
     allow_all_files: false,
     allowed_file_ids: [DEMO_DATASET_ID],
@@ -233,3 +241,185 @@ test('applyEditProposal executes permitted team edits, supports undo snapshot, a
   assert.equal(rVault.ok, false);
   assert.equal(store.students[0].private_vault.real_name, s1.private_vault.real_name);
 });
+
+test('student role isolates students and teams strictly to own membership', () => {
+  const store = buildSeedStore();
+  const s1 = store.students[0];
+  const s2 = store.students[1];
+
+  const teams: TeamRecord[] = [
+    {
+      id: 't_own',
+      job_id: 'j1',
+      team_name: 'Kendi Takımı',
+      member_ids: [s1.id],
+      member_anon_map: { [s1.id]: s1.filter_payload.anon_id },
+      shared_vision_score: 92,
+      roles: { [s1.id]: 'Yazılım' },
+      rationale: 'Test',
+      rag_titles: [],
+      status: 'approved',
+      track: 'Teknofest',
+      grade_band: 'Lise',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    {
+      id: 't_other',
+      job_id: 'j1',
+      team_name: 'Başka Takım',
+      member_ids: [s2.id],
+      member_anon_map: { [s2.id]: s2.filter_payload.anon_id },
+      shared_vision_score: 95,
+      roles: { [s2.id]: 'Donanım' },
+      rationale: 'Test',
+      rag_titles: [],
+      status: 'approved',
+      track: 'Teknofest',
+      grade_band: 'Lise',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ];
+
+  const studentByLink = {
+    id: 'stu_u1',
+    username: 'ogr1',
+    display_name: 'Farklı İsim',
+    role: 'student' as const,
+    linked_student_id: s1.id,
+    allow_all_files: false,
+    allowed_file_ids: [],
+  };
+
+  const studentByTurkishName = {
+    id: 'stu_u2',
+    username: 'ogr2',
+    display_name: s1.private_vault.real_name.toLocaleLowerCase('tr-TR'),
+    role: 'student' as const,
+    allow_all_files: false,
+    allowed_file_ids: [],
+  };
+
+  assert.deepEqual(
+    filterStudentsByAccess([s1, s2], [], studentByLink).map((s) => s.id),
+    [s1.id],
+  );
+  assert.deepEqual(
+    filterTeamsByAccess(teams, [s1, s2], [], studentByLink).map((t) => t.id),
+    ['t_own'],
+  );
+  assert.deepEqual(
+    filterTeamsByAccess(teams, [s1, s2], [], studentByTurkishName).map((t) => t.id),
+    ['t_own'],
+  );
+});
+
+test('buildManualTeamRecord supports blank auto-create and single student + topic creation', () => {
+  const store = buildSeedStore();
+  store.teams = [];
+  store.unmatched_student_ids = store.students.map((s) => s.id);
+
+  // Case 1: Single student + topic
+  const s1 = store.students[0];
+  const singleRes = buildManualTeamRecord({
+    store,
+    permittedStudents: store.students,
+    input: {
+      member_ids: [s1.id],
+      project_topic: 'Güneş Enerjili Otonom Sera',
+      auto_approve: true,
+    },
+  });
+  assert.equal(singleRes.autoPickedCount, 0);
+  assert.deepEqual(singleRes.team.member_ids, [s1.id]);
+  assert.equal(singleRes.team.project_topic, 'Güneş Enerjili Otonom Sera');
+  assert.equal(singleRes.team.status, 'approved');
+  assert.ok(singleRes.team.team_name.length > 0);
+  assert.equal(store.unmatched_student_ids.includes(s1.id), false);
+
+  // Case 2: Blank auto-generate picks remaining students automatically
+  const blankRes = buildManualTeamRecord({
+    store,
+    permittedStudents: store.students,
+    input: {},
+  });
+  assert.ok(blankRes.autoPickedCount >= 2);
+  assert.ok(blankRes.team.member_ids.length >= 2);
+  assert.ok(Boolean(blankRes.team.project_title));
+  assert.ok(Boolean(blankRes.team.project_purpose));
+});
+
+test('applyEditProposal supports update_project_details with roadmap regeneration and blocks student role', () => {
+  const store = buildSeedStore();
+  const s1 = store.students[0];
+  const team: TeamRecord = {
+    id: 'team_proj',
+    job_id: 'j1',
+    team_name: 'Alfa Takım',
+    member_ids: [s1.id],
+    member_anon_map: { [s1.id]: s1.filter_payload.anon_id },
+    shared_vision_score: 90,
+    roles: { [s1.id]: 'Yazılım' },
+    rationale: 'İlk gerekçe',
+    rag_titles: [],
+    status: 'approved',
+    track: 'Teknofest',
+    grade_band: 'Lise',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  store.teams = [team];
+
+  const prop: EditProposal = {
+    id: 'p_proj',
+    type: 'update_project_details',
+    team_id: 'team_proj',
+    team_name: 'Alfa Takım',
+    summary: 'Proje başlığını ve konusunu güncelle',
+    field_label: 'Proje Bilgileri',
+    before_value: 'Belirsiz',
+    after_value: 'Akıllı Yangın İHA · Orman Koruma',
+    rationale: 'Yeni konuya göre yol haritası yenilenecek.',
+    payload: {
+      project_title: 'Akıllı Yangın İHA',
+      project_topic: 'Orman Yangını Erken Tespit',
+      project_purpose: 'Termal kamera ile yangını erken algılamak.',
+      regenerate_roadmap: true,
+    },
+  };
+
+  // Student role must be rejected
+  const deniedStudent = applyEditProposal(store, prop, new Set(['team_proj']), new Set([s1.id]), 'student');
+  assert.equal(deniedStudent.ok, false);
+
+  // Staff role succeeds and signals roadmap regeneration
+  const applied = applyEditProposal(store, prop, new Set(['team_proj']), new Set([s1.id]), 'client');
+  assert.equal(applied.ok, true);
+  assert.equal(applied.shouldRegenerateRoadmap, true);
+  assert.equal(team.project_title, 'Akıllı Yangın İHA');
+  assert.equal(team.project_topic, 'Orman Yangını Erken Tespit');
+});
+
+test('generateDocumentPdfBuffer renders valid PDF with Turkish UTF-8 characters', async () => {
+  const buf = await generateDocumentPdfBuffer({
+    id: 'doc_test',
+    user_id: 'u1',
+    title: 'Teknofest Ön Değerlendirme Raporu — Öğrenci Şablonu',
+    subtitle: 'BİLSEM & TÜBİTAK Uyumlu Taslak',
+    file_name: 'on-degerlendirme.pdf',
+    doc_type: 'Ön Değerlendirme',
+    sections: [
+      {
+        heading: '1. Proje Özeti ve Amaç',
+        body: 'Öğrencilerimizin geliştirdiği özgün sistem, çevre dostu enerji yönetimini hedeflemektedir (ğüşöçıİĞÜŞÖÇ).',
+        bullets: ['İlk aşama literatür taraması', 'Prototip test ve ölçüm çıktıları'],
+      },
+    ],
+    created_at: new Date().toISOString(),
+  });
+  assert.ok(Buffer.isBuffer(buf));
+  assert.ok(buf.length > 1000);
+  assert.equal(buf.subarray(0, 5).toString('ascii'), '%PDF-');
+});
+

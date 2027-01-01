@@ -230,7 +230,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "client"]
+          "enum": ["admin", "client", "student"]
         },
         "isOnline": {
           "type": "boolean"
@@ -246,6 +246,71 @@
         "displayName",
         "role",
         "isOnline",
+        "updatedAt"
+      ]
+    },
+    "EncryptedWorkspaceVault": {
+      "title": "EncryptedWorkspaceVault",
+      "description": "Client-side AES-256-GCM encrypted workspace vault for cross-computer restoration of accounts and unmasked records.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "vaultId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cipherText": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 900000
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "payloadVersion": {
+          "type": "number"
+        },
+        "workspaceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summaryHint": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "vaultId",
+        "cipherText",
+        "iv",
+        "salt",
+        "payloadVersion",
+        "workspaceLabel",
+        "createdAt",
         "updatedAt"
       ]
     }
@@ -266,6 +331,10 @@
     "/backups/{ownerId}/presence/{staffId}": {
       "schema": { "$ref": "#/entities/StaffPresence" },
       "description": "Online/offline presence summaries for staff accounts scoped to ownerId."
+    },
+    "/backups/{ownerId}/vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/EncryptedWorkspaceVault" },
+      "description": "AES-256-GCM encrypted full workspace backup scoped to ownerId for cross-computer restore."
     }
   }
 }

@@ -172,7 +172,7 @@ export interface AnonymizedBackupPayload {
   presence: Array<{
     staffId: string;
     displayName: string;
-    role: 'admin' | 'client';
+    role: 'admin' | 'client' | 'student';
     isOnline: boolean;
   }>;
 }
@@ -273,7 +273,7 @@ export async function pushAnonymizedBackup(
         ownerId,
         staffId: safeStaffId,
         displayName: p.displayName.slice(0, 100) || 'Personel',
-        role: p.role === 'admin' ? 'admin' : 'client',
+        role: p.role === 'admin' || p.role === 'student' ? p.role : 'client',
         isOnline: Boolean(p.isOnline),
         updatedAt: serverTimestamp(),
       });
@@ -395,5 +395,207 @@ export async function fetchAnonymizedBackup(): Promise<RemoteBackupSummary> {
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `backups/${ownerId}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Client-Side AES-256-GCM Encrypted Cross-Computer Workspace Vault
+// ------------------------------------------------------------------
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+async function deriveVaultAesKey(passphrase: string, saltBytes: Uint8Array): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  const saltCopy = new Uint8Array(saltBytes.byteLength);
+  saltCopy.set(saltBytes);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy.buffer,
+      iterations: 150000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+export async function encryptWorkspacePayload(
+  payload: unknown,
+  passphrase: string,
+): Promise<{ cipherText: string; iv: string; salt: string }> {
+  if (!passphrase || passphrase.length < 4) {
+    throw new Error('Şifreli bulut kasası için en az 4 karakterli bir anahtar belirleyin.');
+  }
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const ivBytes = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveVaultAesKey(passphrase, saltBytes);
+  const plainBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const encryptedBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: ivBytes },
+    key,
+    plainBytes,
+  );
+  return {
+    cipherText: bytesToBase64(new Uint8Array(encryptedBuf)),
+    iv: bytesToBase64(ivBytes),
+    salt: bytesToBase64(saltBytes),
+  };
+}
+
+export async function decryptWorkspacePayload<T = unknown>(
+  encrypted: { cipherText: string; iv: string; salt: string },
+  passphrase: string,
+): Promise<T> {
+  if (!passphrase) {
+    throw new Error('Bulut kasasını açmak için şifreleme anahtarını girin.');
+  }
+  const saltBytes = base64ToBytes(encrypted.salt);
+  const ivBytes = base64ToBytes(encrypted.iv);
+  const cipherBytes = base64ToBytes(encrypted.cipherText);
+  const key = await deriveVaultAesKey(passphrase, saltBytes);
+  const ivCopy = new Uint8Array(ivBytes.byteLength);
+  ivCopy.set(ivBytes);
+  const cipherCopy = new Uint8Array(cipherBytes.byteLength);
+  cipherCopy.set(cipherBytes);
+  try {
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: ivCopy.buffer },
+      key,
+      cipherCopy.buffer,
+    );
+    const jsonText = new TextDecoder().decode(plainBuf);
+    return JSON.parse(jsonText) as T;
+  } catch {
+    throw new Error('Kasa şifresi hatalı veya veri çözümlenemedi.');
+  }
+}
+
+export async function pushEncryptedWorkspaceVault(params: {
+  fullStorePayload: unknown;
+  passphrase: string;
+  summaryHint: string;
+}): Promise<{ uploadedAt: string }> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('Şifreli bulut kasası için doğrulanmış Google hesabıyla giriş yapın.');
+  }
+  const ownerId = user.uid;
+  const vaultId = 'primary';
+  const vaultPath = `backups/${ownerId}/vault/${vaultId}`;
+
+  const encrypted = await encryptWorkspacePayload(params.fullStorePayload, params.passphrase);
+  if (encrypted.cipherText.length > 890000) {
+    throw new Error('Çalışma alanı boyutu bulut kasası sınırını aşıyor. Gereksiz eski kayıtları temizleyin.');
+  }
+
+  try {
+    const metaRef = doc(db, 'backups', ownerId);
+    const metaSnap = await getDoc(metaRef);
+    if (!metaSnap.exists()) {
+      await setDoc(metaRef, {
+        ownerId,
+        workspaceLabel: 'Tunga AI Çalışma Alanı',
+        studentCount: 0,
+        teamCount: 0,
+        approvedTeamCount: 0,
+        payloadVersion: 2,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const vaultRef = doc(db, 'backups', ownerId, 'vault', vaultId);
+    const existingVault = await getDoc(vaultRef);
+    const baseData = {
+      ownerId,
+      vaultId,
+      cipherText: encrypted.cipherText,
+      iv: encrypted.iv,
+      salt: encrypted.salt,
+      payloadVersion: 2,
+      workspaceLabel: 'Tunga AI Tam Çalışma Alanı',
+      summaryHint: params.summaryHint.slice(0, 190),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingVault.exists()) {
+      await setDoc(vaultRef, {
+        ...baseData,
+        createdAt: existingVault.data().createdAt,
+      });
+    } else {
+      await setDoc(vaultRef, {
+        ...baseData,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    return { uploadedAt: new Date().toISOString() };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, vaultPath);
+  }
+}
+
+export async function fetchEncryptedWorkspaceVault(passphrase: string): Promise<{
+  exists: boolean;
+  summaryHint?: string;
+  decryptedStore?: unknown;
+}> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('Bulut kasasını indirmek için Google hesabıyla giriş yapın.');
+  }
+  const ownerId = user.uid;
+  const vaultRef = doc(db, 'backups', ownerId, 'vault', 'primary');
+
+  try {
+    const snap = await getDoc(vaultRef);
+    if (!snap.exists()) {
+      return { exists: false };
+    }
+    const data = snap.data();
+    const decryptedStore = await decryptWorkspacePayload(
+      {
+        cipherText: String(data.cipherText || ''),
+        iv: String(data.iv || ''),
+        salt: String(data.salt || ''),
+      },
+      passphrase,
+    );
+    return {
+      exists: true,
+      summaryHint: data.summaryHint ? String(data.summaryHint) : undefined,
+      decryptedStore,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Kasa şifresi')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.GET, `backups/${ownerId}/vault/primary`);
   }
 }

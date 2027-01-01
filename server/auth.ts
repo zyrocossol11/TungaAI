@@ -127,6 +127,17 @@ export function getActiveOnlineUserIds(nowMs = Date.now()): Set<string> {
   return online;
 }
 
+export function clearAllSessions(): void {
+  sessions.clear();
+}
+
+export function normalizeTurkishName(name: string): string {
+  return String(name || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleLowerCase('tr-TR');
+}
+
 export function toPublicStaffUser(
   account: StaffAccount,
   onlineIds?: Set<string>,
@@ -138,6 +149,7 @@ export function toPublicStaffUser(
     username: account.username,
     display_name: account.display_name,
     role: account.role,
+    linked_student_id: account.linked_student_id,
     allowed_file_ids: Array.isArray(account.allowed_file_ids) ? account.allowed_file_ids : [],
     allow_all_files: Boolean(account.allow_all_files),
     created_at: account.created_at,
@@ -147,10 +159,30 @@ export function toPublicStaffUser(
   };
 }
 
+export function findMatchedStudentForUser(
+  students: StudentRecord[],
+  user: Pick<PublicStaffUser, 'role' | 'linked_student_id' | 'display_name' | 'username'>,
+): StudentRecord | null {
+  if (user.role !== 'student') return null;
+  if (user.linked_student_id) {
+    const byId = students.find((s) => s.id === user.linked_student_id);
+    if (byId) return byId;
+  }
+  const targetDisplay = normalizeTurkishName(user.display_name);
+  const targetUsername = normalizeTurkishName(user.username);
+  return (
+    students.find((s) => {
+      const real = normalizeTurkishName(s.private_vault.real_name);
+      return real.length > 0 && (real === targetDisplay || real === targetUsername);
+    }) || null
+  );
+}
+
 export function canUserAccessDataset(
   user: Pick<PublicStaffUser, 'role' | 'allow_all_files' | 'allowed_file_ids'>,
   datasetId: string,
 ): boolean {
+  if (user.role === 'student') return false;
   if (user.role === 'admin' || user.allow_all_files) return true;
   return user.allowed_file_ids.includes(datasetId);
 }
@@ -175,8 +207,15 @@ export function buildStudentDatasetMap(
 export function filterStudentsByAccess(
   students: StudentRecord[],
   importedFiles: ImportedFileRecord[],
-  user: Pick<PublicStaffUser, 'role' | 'allow_all_files' | 'allowed_file_ids'>,
+  user: Pick<
+    PublicStaffUser,
+    'role' | 'allow_all_files' | 'allowed_file_ids' | 'linked_student_id' | 'display_name' | 'username'
+  >,
 ): StudentRecord[] {
+  if (user.role === 'student') {
+    const selfStudent = findMatchedStudentForUser(students, user);
+    return selfStudent ? [selfStudent] : [];
+  }
   if (user.role === 'admin' || user.allow_all_files) return students;
   const studentFileMap = buildStudentDatasetMap(importedFiles);
   return students.filter((s) => {
@@ -195,8 +234,16 @@ export function filterTeamsByAccess(
   teams: TeamRecord[],
   students: StudentRecord[],
   importedFiles: ImportedFileRecord[],
-  user: Pick<PublicStaffUser, 'role' | 'allow_all_files' | 'allowed_file_ids'>,
+  user: Pick<
+    PublicStaffUser,
+    'role' | 'allow_all_files' | 'allowed_file_ids' | 'linked_student_id' | 'display_name' | 'username'
+  >,
 ): TeamRecord[] {
+  if (user.role === 'student') {
+    const selfStudent = findMatchedStudentForUser(students, user);
+    if (!selfStudent) return [];
+    return teams.filter((t) => t.member_ids.includes(selfStudent.id));
+  }
   if (user.role === 'admin' || user.allow_all_files) return teams;
   const allowedIds = new Set(
     filterStudentsByAccess(students, importedFiles, user).map((s) => s.id),

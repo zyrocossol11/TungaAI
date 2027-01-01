@@ -6,7 +6,7 @@ export const ALL_ROLES: RoleType[] = ['Yazılım', 'Donanım', 'Tasarım', 'Ara�
 export const ALL_GRADE_BANDS: GradeBand[] = ['Ortaokul', 'Lise'];
 export const ALL_TRACKS: TrackType[] = ['Teknofest', 'BİLSEM', 'TÜBİTAK'];
 
-export type StaffRole = 'admin' | 'client';
+export type StaffRole = 'admin' | 'client' | 'student';
 export const DEMO_DATASET_ID = '__demo__';
 
 export interface StaffAccount {
@@ -14,6 +14,7 @@ export interface StaffAccount {
   username: string;
   display_name: string;
   role: StaffRole;
+  linked_student_id?: string;
   password_hash: string;
   allowed_file_ids: string[];
   allow_all_files: boolean;
@@ -27,6 +28,7 @@ export interface PublicStaffUser {
   username: string;
   display_name: string;
   role: StaffRole;
+  linked_student_id?: string;
   allowed_file_ids: string[];
   allow_all_files: boolean;
   created_at: string;
@@ -187,6 +189,9 @@ export interface TeamRecord {
   id: string;
   job_id: string;
   team_name: string;
+  project_title?: string;
+  project_purpose?: string;
+  project_topic?: string;
   track: TrackType;
   grade_band: GradeBand;
   shared_vision_score: number;
@@ -205,6 +210,9 @@ export interface TeamViewRecord {
   id: string;
   job_id: string;
   team_name: string;
+  project_title?: string;
+  project_purpose?: string;
+  project_topic?: string;
   track: TrackType;
   grade_band: GradeBand;
   shared_vision_score: number;
@@ -226,7 +234,9 @@ export type EditProposalType =
   | 'update_rationale'
   | 'update_competition_name'
   | 'update_roadmap_phase'
-  | 'update_member_task';
+  | 'update_member_task'
+  | 'update_project_details'
+  | 'regenerate_roadmap';
 
 export interface EditProposal {
   id: string;
@@ -241,6 +251,32 @@ export interface EditProposal {
   payload: Record<string, unknown>;
 }
 
+export interface GeneratedDocumentRef {
+  id: string;
+  title: string;
+  file_name: string;
+  doc_type: string;
+  team_id?: string;
+  created_at: string;
+}
+
+export interface GeneratedDocument {
+  id: string;
+  user_id: string;
+  title: string;
+  subtitle?: string;
+  file_name: string;
+  doc_type: string;
+  team_id?: string;
+  competition_name?: string;
+  sections: Array<{
+    heading: string;
+    body: string;
+    bullets?: string[];
+  }>;
+  created_at: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -248,6 +284,16 @@ export interface ChatMessage {
   created_at: string;
   proposal?: EditProposal | null;
   proposal_status?: 'pending' | 'accepted' | 'rejected' | 'revised';
+  document_ref?: GeneratedDocumentRef | null;
+}
+
+export interface ChatSession {
+  id: string;
+  user_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  messages: ChatMessage[];
 }
 
 export type JobStage =
@@ -361,6 +407,8 @@ export interface StoreSchema {
   jobs: MatchingJob[];
   institution_codes: Record<string, string>;
   staff: StaffAccount[];
+  chat_sessions: ChatSession[];
+  generated_docs: GeneratedDocument[];
   admin_username?: string;
   admin_credential_hash?: string;
 }

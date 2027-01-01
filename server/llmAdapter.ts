@@ -298,7 +298,7 @@ export async function callLLMForMatching(params: {
 
   const ai = new GoogleGenAI({
     apiKey: geminiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { timeout: 25000, headers: { 'User-Agent': 'aistudio-build' } },
   });
 
   const interaction = await ai.interactions.create({
@@ -306,9 +306,6 @@ export async function callLLMForMatching(params: {
     system_instruction: params.systemPrompt,
     input: params.userPrompt,
     store: false,
-    generation_config: {
-      thinking_level: 'low',
-    },
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -345,7 +342,17 @@ export async function callLLMForMatching(params: {
     },
   });
 
-  const rawText = interaction.output_text?.trim() || '';
+  const rawObj = interaction as unknown as {
+    output_text?: string;
+    outputs?: Array<{ text?: string; content?: string }>;
+  };
+  const rawText =
+    rawObj.output_text?.trim() ||
+    (rawObj.outputs || [])
+      .map((o) => o?.text || o?.content || '')
+      .filter(Boolean)
+      .join('\n')
+      .trim();
   if (!rawText) {
     throw new Error('Gemini boş yanıt döndürdü.');
   }

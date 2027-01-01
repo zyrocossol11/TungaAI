@@ -1,8 +1,8 @@
 // server.ts
 import "dotenv/config";
-import crypto6 from "node:crypto";
-import fs3 from "node:fs";
-import path4 from "node:path";
+import crypto7 from "node:crypto";
+import fs4 from "node:fs";
+import path5 from "node:path";
 import express from "express";
 import multer from "multer";
 
@@ -104,6 +104,12 @@ function getActiveOnlineUserIds(nowMs = Date.now()) {
   }
   return online;
 }
+function clearAllSessions() {
+  sessions.clear();
+}
+function normalizeTurkishName(name) {
+  return String(name || "").replace(/\s+/g, " ").trim().toLocaleLowerCase("tr-TR");
+}
 function toPublicStaffUser(account, onlineIds) {
   const isOnline = (onlineIds ? onlineIds.has(account.id) : false) || isStaffOnline(account.last_seen_at);
   return {
@@ -111,6 +117,7 @@ function toPublicStaffUser(account, onlineIds) {
     username: account.username,
     display_name: account.display_name,
     role: account.role,
+    linked_student_id: account.linked_student_id,
     allowed_file_ids: Array.isArray(account.allowed_file_ids) ? account.allowed_file_ids : [],
     allow_all_files: Boolean(account.allow_all_files),
     created_at: account.created_at,
@@ -119,7 +126,21 @@ function toPublicStaffUser(account, onlineIds) {
     is_online: isOnline
   };
 }
+function findMatchedStudentForUser(students, user) {
+  if (user.role !== "student") return null;
+  if (user.linked_student_id) {
+    const byId = students.find((s) => s.id === user.linked_student_id);
+    if (byId) return byId;
+  }
+  const targetDisplay = normalizeTurkishName(user.display_name);
+  const targetUsername = normalizeTurkishName(user.username);
+  return students.find((s) => {
+    const real = normalizeTurkishName(s.private_vault.real_name);
+    return real.length > 0 && (real === targetDisplay || real === targetUsername);
+  }) || null;
+}
 function canUserAccessDataset(user, datasetId) {
+  if (user.role === "student") return false;
   if (user.role === "admin" || user.allow_all_files) return true;
   return user.allowed_file_ids.includes(datasetId);
 }
@@ -138,6 +159,10 @@ function buildStudentDatasetMap(importedFiles) {
   return map;
 }
 function filterStudentsByAccess(students, importedFiles, user) {
+  if (user.role === "student") {
+    const selfStudent = findMatchedStudentForUser(students, user);
+    return selfStudent ? [selfStudent] : [];
+  }
   if (user.role === "admin" || user.allow_all_files) return students;
   const studentFileMap = buildStudentDatasetMap(importedFiles);
   return students.filter((s) => {
@@ -152,6 +177,11 @@ function filterStudentsByAccess(students, importedFiles, user) {
   });
 }
 function filterTeamsByAccess(teams, students, importedFiles, user) {
+  if (user.role === "student") {
+    const selfStudent = findMatchedStudentForUser(students, user);
+    if (!selfStudent) return [];
+    return teams.filter((t) => t.member_ids.includes(selfStudent.id));
+  }
   if (user.role === "admin" || user.allow_all_files) return teams;
   const allowedIds = new Set(
     filterStudentsByAccess(students, importedFiles, user).map((s) => s.id)
@@ -1134,7 +1164,9 @@ Etik ve KVKK Uyumu: Proje formlar\u0131nda, anketlerde ve d\u0131\u015F yapay ze
     unmatched_student_ids: [],
     jobs: [],
     institution_codes: institutionCodes,
-    staff: []
+    staff: [],
+    chat_sessions: [],
+    generated_docs: []
   };
 }
 
@@ -1185,6 +1217,8 @@ function getStore() {
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       institution_codes: parsed.institution_codes || {},
       staff: Array.isArray(parsed.staff) ? parsed.staff : [],
+      chat_sessions: Array.isArray(parsed.chat_sessions) ? parsed.chat_sessions : [],
+      generated_docs: Array.isArray(parsed.generated_docs) ? parsed.generated_docs : [],
       admin_username: typeof parsed.admin_username === "string" ? parsed.admin_username : void 0,
       admin_credential_hash: typeof parsed.admin_credential_hash === "string" ? parsed.admin_credential_hash : void 0
     };
@@ -1204,6 +1238,26 @@ function getStore() {
 function saveStore(store) {
   cachedStore = store;
   atomicWriteJson(STORE_PATH, store);
+}
+function replaceStore(nextStore) {
+  const normalized = {
+    version: nextStore.version || 1,
+    students: Array.isArray(nextStore.students) ? nextStore.students : [],
+    imported_files: Array.isArray(nextStore.imported_files) ? nextStore.imported_files : [],
+    regulations: Array.isArray(nextStore.regulations) ? nextStore.regulations : [],
+    rules: { ...DEFAULT_RULES, ...nextStore.rules || {} },
+    teams: Array.isArray(nextStore.teams) ? nextStore.teams : [],
+    unmatched_student_ids: Array.isArray(nextStore.unmatched_student_ids) ? nextStore.unmatched_student_ids : [],
+    jobs: Array.isArray(nextStore.jobs) ? nextStore.jobs : [],
+    institution_codes: nextStore.institution_codes || {},
+    staff: Array.isArray(nextStore.staff) ? nextStore.staff : [],
+    chat_sessions: Array.isArray(nextStore.chat_sessions) ? nextStore.chat_sessions : [],
+    generated_docs: Array.isArray(nextStore.generated_docs) ? nextStore.generated_docs : [],
+    admin_username: typeof nextStore.admin_username === "string" ? nextStore.admin_username : void 0,
+    admin_credential_hash: typeof nextStore.admin_credential_hash === "string" ? nextStore.admin_credential_hash : void 0
+  };
+  saveStore(normalized);
+  return normalized;
 }
 function getOrAssignInstitutionCode(store, institutionName) {
   const key = (institutionName || "").replace(/\s+/g, " ").trim();
@@ -1527,6 +1581,188 @@ async function callLLMForMatching(params) {
   return { rawText, provider: "gemini", model: "gemini-helium" };
 }
 
+// server/pdfGenerator.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import PDFDocument from "pdfkit";
+function resolveFontPaths() {
+  const candidates = [
+    {
+      regular: path2.resolve(process.cwd(), "server/fonts/DejaVuSans.ttf"),
+      bold: path2.resolve(process.cwd(), "server/fonts/DejaVuSans-Bold.ttf")
+    },
+    {
+      regular: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      bold: "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    }
+  ];
+  for (const c of candidates) {
+    if (fs2.existsSync(c.regular)) {
+      return {
+        regular: c.regular,
+        bold: fs2.existsSync(c.bold) ? c.bold : c.regular
+      };
+    }
+  }
+  return { regular: null, bold: null };
+}
+function sanitizePdfFilename(name) {
+  const trMap = {
+    \u00E7: "c",
+    \u00C7: "C",
+    \u011F: "g",
+    \u011E: "G",
+    \u0131: "i",
+    \u0130: "I",
+    \u00F6: "o",
+    \u00D6: "O",
+    \u015F: "s",
+    \u015E: "S",
+    \u00FC: "u",
+    \u00DC: "U"
+  };
+  const replaced = String(name || "tunga-rapor").split("").map((ch) => trMap[ch] || ch).join("");
+  const cleaned = replaced.toLowerCase().replace(/\.pdf$/i, "").replace(/[^a-z0-9\-_]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 72);
+  return `${cleaned || "tunga-rapor"}.pdf`;
+}
+async function generateDocumentPdfBuffer(docData) {
+  const fonts = resolveFontPaths();
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 52, bottom: 52, left: 52, right: 52 },
+      info: {
+        Title: docData.title,
+        Author: "Tunga AI",
+        Subject: docData.doc_type
+      }
+    });
+    const chunks = [];
+    doc.on("data", (chunk) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    if (fonts.regular) {
+      doc.registerFont("TungaRegular", fonts.regular);
+      doc.registerFont("TungaBold", fonts.bold || fonts.regular);
+    }
+    const regularFont = fonts.regular ? "TungaRegular" : "Helvetica";
+    const boldFont = fonts.bold ? "TungaBold" : "Helvetica-Bold";
+    doc.font(boldFont).fontSize(9.5).fillColor("#0F766E").text(`TUNGA AI  \xB7  ${(docData.doc_type || "PROJE RAPORU").toLocaleUpperCase("tr-TR")}`, {
+      align: "left"
+    });
+    doc.moveDown(0.35);
+    doc.font(boldFont).fontSize(19).fillColor("#0F172A").text(docData.title || "Proje Raporu");
+    if (docData.subtitle || docData.competition_name) {
+      doc.moveDown(0.25);
+      doc.font(regularFont).fontSize(10.5).fillColor("#475569").text(
+        [docData.competition_name, docData.subtitle].filter(Boolean).join("  \xB7  ")
+      );
+    }
+    doc.moveDown(0.45);
+    const ruleY = doc.y;
+    doc.strokeColor("#CBD5E1").lineWidth(1).moveTo(52, ruleY).lineTo(543, ruleY).stroke();
+    doc.moveDown(0.8);
+    for (const sec of docData.sections || []) {
+      if (doc.y > 700) {
+        doc.addPage();
+      }
+      doc.font(boldFont).fontSize(12.5).fillColor("#0F766E").text(sec.heading || "B\xF6l\xFCm");
+      doc.moveDown(0.25);
+      if (sec.body && sec.body.trim()) {
+        doc.font(regularFont).fontSize(10.2).fillColor("#1E293B").text(sec.body.trim(), {
+          lineGap: 3.5,
+          align: "left"
+        });
+        doc.moveDown(0.35);
+      }
+      if (Array.isArray(sec.bullets) && sec.bullets.length > 0) {
+        for (const bullet of sec.bullets) {
+          const text = String(bullet || "").trim();
+          if (!text) continue;
+          if (doc.y > 745) {
+            doc.addPage();
+          }
+          doc.font(regularFont).fontSize(10).fillColor("#334155").text(`\u2022  ${text}`, {
+            indent: 10,
+            lineGap: 2.5
+          });
+        }
+        doc.moveDown(0.4);
+      }
+      doc.moveDown(0.45);
+    }
+    doc.moveDown(0.5);
+    doc.font(regularFont).fontSize(8.5).fillColor("#64748B").text(
+      `Olu\u015Fturulma Tarihi: ${new Date(docData.created_at || Date.now()).toLocaleDateString("tr-TR")}  \xB7  Tunga AI Proje Y\xF6netim Platformu`,
+      { align: "right" }
+    );
+    doc.end();
+  });
+}
+function buildRoadmapDocument(team, roadmap, userId) {
+  const sections = [
+    {
+      heading: "1. Proje K\xFCnyesi ve \xD6zet",
+      body: [
+        team.project_title ? `Proje Ba\u015Fl\u0131\u011F\u0131: ${team.project_title}` : "",
+        team.project_topic ? `Proje Konusu: ${team.project_topic}` : "",
+        team.project_purpose ? `Proje Amac\u0131: ${team.project_purpose}` : "",
+        `Tak\u0131m \xDCyeleri: ${team.members.map((m) => `${m.display_name || m.anon_id} (${m.assigned_role})`).join(", ")}`,
+        roadmap.summary
+      ].filter(Boolean).join("\n\n")
+    },
+    {
+      heading: `2. Ba\u015Fvuru Format\u0131: ${roadmap.format_overview.document_type}`,
+      body: "Yar\u0131\u015Fma / konferans de\u011Ferlendirme a\u011F\u0131rl\u0131klar\u0131 ve dikkat edilecek temel kurallar:",
+      bullets: [
+        ...roadmap.format_overview.evaluation_criteria.map(
+          (c) => `${c.criterion} (${c.weight}): ${c.tip}`
+        ),
+        ...roadmap.format_overview.disqualification_warnings.map((w) => `Uyar\u0131: ${w}`)
+      ]
+    },
+    {
+      heading: "3. A\u015Famal\u0131 Tak\u0131m Yol Haritas\u0131",
+      body: "Tak\u0131m\u0131n ba\u015Flang\u0131\xE7tan teslim a\u015Famas\u0131na kadar izleyece\u011Fi haftal\u0131k \xE7al\u0131\u015Fma plan\u0131:",
+      bullets: roadmap.phases.map(
+        (p) => `${p.order}. ${p.title} (${p.duration}) \u2014 ${p.goal} [\xC7\u0131kt\u0131lar: ${p.deliverables.join(", ")}]`
+      )
+    },
+    {
+      heading: "4. Ki\u015Fi Bazl\u0131 S\u0131ral\u0131 G\xF6rev ve Ara\u015Ft\u0131rma Plan\u0131",
+      body: "Her ekip \xFCyesinin s\u0131ras\u0131yla y\xFCr\xFCtece\u011Fi ara\u015Ft\u0131rma ve teslim sorumluluklar\u0131:",
+      bullets: roadmap.member_tasks.flatMap((mt) => {
+        const live = team.members.find((m) => m.student_id === mt.student_id);
+        const name = live?.display_name || mt.display_name;
+        return mt.steps.map(
+          (s) => `${name} (${mt.role}) \xB7 Ad\u0131m ${s.order} (${s.duration}): ${s.action} | Ara\u015Ft\u0131rma: ${s.research_topic} | Teslim: ${s.deliverable}`
+        );
+      })
+    },
+    ...roadmap.pre_evaluation_template.map((sec) => ({
+      heading: `\u015Eablon \u2014 ${sec.section}`,
+      body: `${sec.limit_note ? `[${sec.limit_note}] ` : ""}${sec.guidance}
+
+Taslak Ba\u015Flang\u0131\xE7 Metni:
+${sec.starter_text}`,
+      bullets: sec.checklist
+    }))
+  ];
+  const title = team.project_title || `${team.team_name} \u2014 ${roadmap.competition_name} Raporu`;
+  return {
+    id: `doc_rm_${team.id}`,
+    user_id: userId,
+    title,
+    subtitle: `${team.team_name} \xB7 ${team.grade_band}`,
+    file_name: sanitizePdfFilename(`${team.team_name}-${roadmap.competition_name}-rapor`),
+    doc_type: roadmap.format_overview.document_type || "\xD6n De\u011Ferlendirme \u015Eablonu",
+    team_id: team.id,
+    competition_name: roadmap.competition_name,
+    sections,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
 // server/assistantEngine.ts
 var ALLOWED_PROPOSAL_TYPES = /* @__PURE__ */ new Set([
   "rename_team",
@@ -1537,9 +1773,17 @@ var ALLOWED_PROPOSAL_TYPES = /* @__PURE__ */ new Set([
   "update_rationale",
   "update_competition_name",
   "update_roadmap_phase",
-  "update_member_task"
+  "update_member_task",
+  "update_project_details",
+  "regenerate_roadmap"
 ]);
-function applyEditProposal(store, proposal, permittedTeamIds, permittedStudentIds) {
+function applyEditProposal(store, proposal, permittedTeamIds, permittedStudentIds, userRole = "admin") {
+  if (userRole === "student") {
+    return {
+      ok: false,
+      error: "\xD6\u011Frenci hesaplar\u0131 resmi tak\u0131m yap\u0131s\u0131n\u0131 veya yol haritas\u0131n\u0131 do\u011Frudan de\u011Fi\u015Ftiremez."
+    };
+  }
   if (!proposal || !ALLOWED_PROPOSAL_TYPES.has(proposal.type)) {
     return {
       ok: false,
@@ -1681,6 +1925,44 @@ function applyEditProposal(store, proposal, permittedTeamIds, permittedStudentId
       team.updated_at = now;
       return { ok: true, team, previousTeamSnapshot };
     }
+    case "update_project_details": {
+      if (typeof payload.team_name === "string" && payload.team_name.trim()) {
+        team.team_name = payload.team_name.trim().slice(0, 120);
+      }
+      if (typeof payload.project_title === "string") {
+        team.project_title = payload.project_title.trim().slice(0, 180);
+      }
+      if (typeof payload.project_purpose === "string") {
+        team.project_purpose = payload.project_purpose.trim().slice(0, 800);
+      }
+      if (typeof payload.project_topic === "string") {
+        team.project_topic = payload.project_topic.trim().slice(0, 300);
+      }
+      if (typeof payload.rationale === "string" && payload.rationale.trim()) {
+        team.rationale = payload.rationale.trim().slice(0, 1500);
+      }
+      team.updated_at = now;
+      const regen = Boolean(payload.regenerate_roadmap);
+      return {
+        ok: true,
+        team,
+        previousTeamSnapshot,
+        shouldRegenerateRoadmap: regen,
+        competitionNameOverride: typeof payload.competition_name === "string" && payload.competition_name.trim() ? payload.competition_name.trim() : team.roadmap?.competition_name || team.track,
+        customNotesOverride: typeof payload.custom_notes === "string" ? payload.custom_notes.trim() : void 0
+      };
+    }
+    case "regenerate_roadmap": {
+      team.updated_at = now;
+      return {
+        ok: true,
+        team,
+        previousTeamSnapshot,
+        shouldRegenerateRoadmap: true,
+        competitionNameOverride: typeof payload.competition_name === "string" && payload.competition_name.trim() ? payload.competition_name.trim() : team.roadmap?.competition_name || team.track,
+        customNotesOverride: typeof payload.custom_notes === "string" ? payload.custom_notes.trim() : void 0
+      };
+    }
   }
 }
 function extractJsonObject(text) {
@@ -1696,10 +1978,46 @@ function extractJsonObject(text) {
     return null;
   }
 }
+function wantsPdfDocument(message) {
+  const lower = message.toLocaleLowerCase("tr-TR");
+  return /\bpdf\b/i.test(lower) || lower.includes("dosya olu\u015Ftur") || lower.includes("rapor olu\u015Ftur") || lower.includes("\u015Fablona g\xF6re yaz") || lower.includes("\xF6n de\u011Ferlendirme raporu");
+}
+function buildGeneratedDocFromDraft(params) {
+  const rawSections = Array.isArray(params.draft.sections) ? params.draft.sections : [];
+  const sections = rawSections.filter((s) => s && typeof s === "object").slice(0, 12).map((s) => {
+    const obj = s;
+    return {
+      heading: String(obj.heading || "B\xF6l\xFCm").slice(0, 140),
+      body: String(obj.body || "").slice(0, 4e3),
+      bullets: Array.isArray(obj.bullets) ? obj.bullets.map((b) => String(b).slice(0, 400)).filter(Boolean).slice(0, 12) : void 0
+    };
+  });
+  const title = String(params.draft.title || "\xD6n De\u011Ferlendirme Raporu").slice(0, 160);
+  const teamIdRaw = typeof params.draft.team_id === "string" ? params.draft.team_id.trim() : void 0;
+  const validTeam = teamIdRaw ? params.permittedTeams.find((t) => t.id === teamIdRaw) : void 0;
+  return {
+    id: `doc_${crypto3.randomBytes(5).toString("hex")}`,
+    user_id: params.userId,
+    title,
+    subtitle: params.draft.subtitle ? String(params.draft.subtitle).slice(0, 160) : validTeam?.team_name,
+    file_name: sanitizePdfFilename(String(params.draft.file_name || title)),
+    doc_type: String(params.draft.doc_type || "\xD6n De\u011Ferlendirme Raporu").slice(0, 80),
+    team_id: validTeam?.id,
+    competition_name: params.draft.competition_name ? String(params.draft.competition_name).slice(0, 120) : validTeam?.roadmap?.competition_name || validTeam?.track,
+    sections: sections.length > 0 ? sections : [
+      {
+        heading: "1. Proje \xD6zeti",
+        body: String(params.draft.body || params.draft.summary || title).slice(0, 4e3)
+      }
+    ],
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
 async function chatWithAssistant(params) {
   const local = readLocalStrataConfig();
   const isLocalStrata = Boolean(local && local.enabled && local.baseUrl && local.apiKey);
   const useUnmaskedLocal = isLocalStrata && Boolean(local?.sendUnmasked);
+  const isStudent = params.user.role === "student";
   const studentSummary = params.permittedStudents.slice(0, 60).map((s) => ({
     student_id: s.id,
     anon_id: s.filter_payload.anon_id,
@@ -1713,6 +2031,9 @@ async function chatWithAssistant(params) {
   const teamSummary = params.permittedTeams.slice(0, 40).map((t) => ({
     team_id: t.id,
     team_name: t.team_name,
+    project_title: t.project_title || "",
+    project_purpose: t.project_purpose || "",
+    project_topic: t.project_topic || "",
     status: t.status,
     score: t.shared_vision_score,
     track: t.track,
@@ -1729,6 +2050,7 @@ async function chatWithAssistant(params) {
     }),
     roadmap: t.roadmap ? {
       competition_name: t.roadmap.competition_name,
+      document_type: t.roadmap.format_overview.document_type,
       phases: t.roadmap.phases.map((p) => ({
         order: p.order,
         title: p.title,
@@ -1737,10 +2059,11 @@ async function chatWithAssistant(params) {
       }))
     } : null
   }));
-  const systemPrompt = `Sen "Tunga AI Asistan"s\u0131n \u2014 \xF6\u011Fretmenler ve okul idarecileri i\xE7in s\u0131cak, net, pratik T\xFCrk\xE7e konu\u015Fan bir proje dan\u0131\u015Fman\u0131 ve yard\u0131mc\u0131 chatbotsun.
-Normal sohbet sorular\u0131n\u0131 (pedagoji, proje fikirleri, yar\u0131\u015Fma \xF6nerileri, genel sorular) rahat\xE7a yan\u0131tla.
+  const roleLabel = params.user.role === "admin" ? "Y\xF6netici" : isStudent ? "\xD6\u011Frenci" : "\u0130dari Personel / \xD6\u011Fretmen";
+  const systemPrompt = `Sen "Tunga AI Asistan"s\u0131n \u2014 \xF6\u011Fretmenler, idareciler ve \xF6\u011Frenciler i\xE7in s\u0131cak, net, pratik T\xFCrk\xE7e konu\u015Fan bir proje dan\u0131\u015Fman\u0131 ve yard\u0131mc\u0131 chatbotsun.
+Normal sohbet sorular\u0131n\u0131 (pedagoji, proje fikirleri, yar\u0131\u015Fma \xF6nerileri, rapor yaz\u0131m\u0131, genel sorular) rahat\xE7a yan\u0131tla.
 
-KULLANICI: ${params.user.display_name} (${params.user.role === "admin" ? "Y\xF6netici" : "\xD6\u011Fretmen"})
+KULLANICI: ${params.user.display_name} (${roleLabel})
 ER\u0130\u015E\u0130M \u0130ZN\u0130 OLAN \xD6\u011ERENC\u0130LER (${studentSummary.length}):
 ${JSON.stringify(studentSummary)}
 
@@ -1749,11 +2072,11 @@ ${JSON.stringify(teamSummary)}
 
 AKT\u0130F KURALLAR: min ${params.rules.min_team_size}, max ${params.rules.max_team_size} ki\u015Fi; ayn\u0131 kademe=${params.rules.same_grade_band}; tamamlay\u0131c\u0131 rol=${params.rules.require_complementary_roles}.
 
-KES\u0130N G\xDCVENL\u0130K KURALI:
-- Ham \xF6\u011Frenci verilerini (\xF6\u011Frencinin ad\u0131, e-postas\u0131, telefonu, okulu, ekledi\u011Fi ham dosya kay\u0131tlar\u0131) DE\u011E\u0130\u015ET\u0130REMEZS\u0130N. Kullan\u0131c\u0131 ham \xF6\u011Frenci bilgisini de\u011Fi\u015Ftirmeni isterse "proposal": null d\xF6nd\xFCr ve bu verilerin g\xFCvenlik gere\u011Fi kilitli oldu\u011Funu nazik\xE7e a\xE7\u0131kla.
-- De\u011Fi\u015Fiklikleri asla kendili\u011Finden uygulam\u0131\u015F gibi konu\u015Fma; kullan\u0131c\u0131ya "A\u015Fa\u011F\u0131daki onay kutusundan kabul edebilir, reddedebilir veya revize isteyebilirsiniz." de.
+KES\u0130N G\xDCVENL\u0130K KURALLARI:
+- Ham \xF6\u011Frenci verilerini (\xF6\u011Frencinin ad\u0131, e-postas\u0131, telefonu, okulu, ekledi\u011Fi ham dosya kay\u0131tlar\u0131) DE\u011E\u0130\u015ET\u0130REMEZS\u0130N. Kullan\u0131c\u0131 ham \xF6\u011Frenci bilgisini de\u011Fi\u015Ftirmeni isterse "proposal": null d\xF6nd\xFCr.
+${isStudent ? '- Kullan\u0131c\u0131 \xD6\u011ERENC\u0130 rol\xFCnde oldu\u011Fu i\xE7in tak\u0131m kadrosu/onay/proje d\xFCzenleme \xF6nerisi ("proposal") \xDCRETME; "proposal" daima null olsun. Sadece \xF6\u011Frencinin kendi tak\u0131m\u0131 ve projesi hakk\u0131nda rehberlik ver ve isterse PDF raporu tasla\u011F\u0131 ("document_draft") \xFCret.' : '- De\u011Fi\u015Fiklikleri asla kendili\u011Finden uygulam\u0131\u015F gibi konu\u015Fma; kullan\u0131c\u0131ya "A\u015Fa\u011F\u0131daki onay kutusundan kabul edebilir, reddedebilir veya revize isteyebilirsiniz." de.'}
 
-DESTEKLENEN "proposal.type" DE\u011EERLER\u0130:
+${isStudent ? "" : `DESTEKLENEN "proposal.type" DE\u011EERLER\u0130:
 - "rename_team": payload { "team_name": "Yeni Ad" }
 - "set_team_status": payload { "status": "approved" | "hold" | "proposed" }
 - "add_member": payload { "student_id": "...", "role": "Yaz\u0131l\u0131m|Donan\u0131m|Tasar\u0131m|Ara\u015Ft\u0131rma|Sunum" }
@@ -1763,6 +2086,24 @@ DESTEKLENEN "proposal.type" DE\u011EERLER\u0130:
 - "update_competition_name": payload { "competition_name": "..." }
 - "update_roadmap_phase": payload { "phase_order": 1, "title": "...", "duration": "...", "goal": "..." }
 - "update_member_task": payload { "student_id": "...", "step_order": 1, "action": "...", "research_topic": "...", "deliverable": "...", "duration": "..." }
+- "update_project_details": Projenin ba\u015Fl\u0131\u011F\u0131n\u0131, amac\u0131n\u0131, konusunu g\xFCnceller ve istenirse yol haritas\u0131n\u0131 yeniden olu\u015Fturur!
+  payload: { "team_name"?: "...", "project_title"?: "...", "project_purpose"?: "...", "project_topic"?: "...", "regenerate_roadmap": true/false, "competition_name"?: "..." }
+- "regenerate_roadmap": Onaylanan tak\u0131m\u0131n yol haritas\u0131n\u0131 yeni konu/yar\u0131\u015Fmaya g\xF6re yeniden olu\u015Fturur.
+  payload: { "competition_name"?: "...", "custom_notes"?: "..." }`}
+
+PDF DOSYASI OLU\u015ETURMA ("document_draft"):
+Kullan\u0131c\u0131 \xF6n de\u011Ferlendirme raporu, proje \xF6zeti, yol haritas\u0131 veya herhangi bir belgeyi **PDF olarak** olu\u015Fturman\u0131 isterse JSON i\xE7inde "document_draft" alan\u0131n\u0131 doldur:
+"document_draft": null veya {
+  "title": "Rapor Ba\u015Fl\u0131\u011F\u0131",
+  "subtitle": "Tak\u0131m veya Alt Ba\u015Fl\u0131k",
+  "file_name": "on-degerlendirme-raporu.pdf",
+  "doc_type": "Teknofest \xD6TR / T\xDCB\u0130TAK 2204-A / Proje Raporu",
+  "team_id": "varsa ilgili tak\u0131m id",
+  "competition_name": "ilgili yar\u0131\u015Fma ad\u0131",
+  "sections": [
+    { "heading": "1. Proje \xD6zeti", "body": "Detayl\u0131 ve formata uygun T\xFCrk\xE7e metin...", "bullets": ["iste\u011Fe ba\u011Fl\u0131 madde 1", "madde 2"] }
+  ]
+}
 
 ${params.reviseContext ? `KULLANICI BU \xD6NER\u0130Y\u0130 REV\u0130ZE ETMEN\u0130 \u0130ST\u0130YOR: ${JSON.stringify(params.reviseContext)}` : ""}
 
@@ -1774,12 +2115,13 @@ YANIT FORMATI (YALNIZCA GE\xC7ERL\u0130 JSON):
     "summary": "Tek c\xFCmlelik net de\u011Fi\u015Fiklik \xF6zeti",
     "team_id": "tak\u0131m id",
     "team_name": "tak\u0131m ad\u0131",
-    "field_label": "De\u011Fi\u015Fecek alan (\xF6r. Tak\u0131m \xDCyesi, Rol, Yol Haritas\u0131)",
+    "field_label": "De\u011Fi\u015Fecek alan (\xF6r. Proje Konusu & Yol Haritas\u0131)",
     "before_value": "\xD6nceki k\u0131sa de\u011Fer",
     "after_value": "Yeni k\u0131sa de\u011Fer",
     "rationale": "K\u0131sa gerek\xE7e",
     "payload": { ... }
-  }
+  },
+  "document_draft": null veya { ... }
 }`;
   const safeHistory = params.history.slice(-8).map((m) => `${m.role === "user" ? "Kullan\u0131c\u0131" : "Asistan"}: ${m.content.slice(0, 600)}`).join("\n");
   const userContent = `${safeHistory ? `\xD6NCEK\u0130 KONU\u015EMA:
@@ -1838,15 +2180,25 @@ ${useUnmaskedLocal ? params.message : scrubPII(params.message).cleaned}`;
   }
   const parsed = extractJsonObject(rawText);
   if (!parsed) {
+    const fallbackDoc = wantsPdfDocument(params.message) && rawText ? buildGeneratedDocFromDraft({
+      draft: {
+        title: "Tunga AI Proje Raporu",
+        doc_type: "Proje Raporu",
+        sections: [{ heading: "Haz\u0131rlanan Rapor \u0130\xE7eri\u011Fi", body: rawText }]
+      },
+      userId: params.user.id,
+      permittedTeams: params.permittedTeams
+    }) : null;
     return {
       reply: rawText || "Yan\u0131t al\u0131namad\u0131, l\xFCtfen sorunuzu tekrar yazar m\u0131s\u0131n\u0131z?",
       proposal: null,
+      document: fallbackDoc,
       provider
     };
   }
   const reply = String(parsed.reply || "").trim() || rawText;
   let proposal = null;
-  if (parsed.proposal && typeof parsed.proposal === "object") {
+  if (!isStudent && parsed.proposal && typeof parsed.proposal === "object") {
     const p = parsed.proposal;
     const type = String(p.type || "");
     const teamId = String(p.team_id || "").trim();
@@ -1866,17 +2218,38 @@ ${useUnmaskedLocal ? params.message : scrubPII(params.message).cleaned}`;
       };
     }
   }
-  return { reply, proposal, provider };
+  let document = null;
+  if (parsed.document_draft && typeof parsed.document_draft === "object") {
+    document = buildGeneratedDocFromDraft({
+      draft: parsed.document_draft,
+      userId: params.user.id,
+      permittedTeams: params.permittedTeams
+    });
+  } else if (wantsPdfDocument(params.message) && reply) {
+    const firstTeam = params.permittedTeams[0];
+    document = buildGeneratedDocFromDraft({
+      draft: {
+        title: firstTeam?.project_title || `${firstTeam?.team_name || "Proje"} \xD6n De\u011Ferlendirme Raporu`,
+        doc_type: firstTeam?.roadmap?.format_overview.document_type || "\xD6n De\u011Ferlendirme Raporu",
+        team_id: firstTeam?.id,
+        competition_name: firstTeam?.roadmap?.competition_name || firstTeam?.track,
+        sections: [{ heading: "Haz\u0131rlanan Rapor \u0130\xE7eri\u011Fi", body: reply }]
+      },
+      userId: params.user.id,
+      permittedTeams: params.permittedTeams
+    });
+  }
+  return { reply, proposal, document, provider };
 }
 
 // server/documentParser.ts
-import path2 from "node:path";
+import path3 from "node:path";
 import mammoth from "mammoth";
 import { PDFParse } from "pdf-parse";
 var ALLOWED_DOC_EXTS = /* @__PURE__ */ new Set([".pdf", ".docx", ".txt", ".md"]);
 async function extractTextFromDocument(buffer, originalName) {
-  const safeName = path2.basename(originalName || "belge.txt");
-  const ext = path2.extname(safeName).toLowerCase();
+  const safeName = path3.basename(originalName || "belge.txt");
+  const ext = path3.extname(safeName).toLowerCase();
   if (!ALLOWED_DOC_EXTS.has(ext)) {
     throw new Error("Desteklenmeyen dosya t\xFCr\xFC. Sadece PDF, DOCX, TXT veya MD y\xFCkleyebilirsiniz.");
   }
@@ -2562,10 +2935,15 @@ function buildFallbackRoadmap(params) {
       }
     ]
   }));
+  const projectContextLine = [
+    team.project_title ? `Proje Ba\u015Fl\u0131\u011F\u0131: ${team.project_title}` : "",
+    team.project_topic ? `Konu: ${team.project_topic}` : "",
+    team.project_purpose ? `Ama\xE7: ${team.project_purpose}` : ""
+  ].filter(Boolean).join(" \xB7 ");
   return {
     competition_name: cleanName,
     category: cleanCategory,
-    summary: webNotes.slice(0, 420) || `${team.team_name} tak\u0131m\u0131 i\xE7in ${cleanName} (${cleanCategory}) s\xFCrecine uyumlu a\u015Famal\u0131 yol haritas\u0131 ve \xF6n de\u011Ferlendirme \u015Fablonu.`,
+    summary: webNotes.slice(0, 420) || `${team.project_title || team.team_name} i\xE7in ${cleanName} (${cleanCategory}) s\xFCrecine uyumlu a\u015Famal\u0131 yol haritas\u0131 ve \xF6n de\u011Ferlendirme \u015Fablonu.${projectContextLine ? ` (${projectContextLine})` : ""}`,
     generated_at: (/* @__PURE__ */ new Date()).toISOString(),
     provider_used: providerUsed,
     web_grounded: webGrounded,
@@ -2619,14 +2997,14 @@ function buildFallbackRoadmap(params) {
         section: "1. Proje Ba\u015Fl\u0131\u011F\u0131 ve \xD6zet",
         limit_note: "K\u0131sa ve net (150\u2013250 kelime \xF6nerilir)",
         guidance: "Sorunu, y\xF6ntemi, yenilik\xE7i y\xF6n\xFC ve beklenen etkiyi tek paragrafta \xF6zetleyin.",
-        starter_text: `${team.team_name} projesi, [hedef kitle] i\xE7in [temel problem] sorununa [y\xF6ntem] ile yenilik\xE7i bir \xE7\xF6z\xFCm sunmaktad\u0131r.`,
+        starter_text: `${team.project_title || team.team_name} projesi, ${team.project_topic ? `${team.project_topic} alan\u0131nda` : "[hedef kitle] i\xE7in"} ${team.project_purpose || "[temel problem] sorununa yenilik\xE7i bir \xE7\xF6z\xFCm"} sunmaktad\u0131r.`,
         checklist: ["Hedef kitle net mi?", "Somut ama\xE7 ve \xF6l\xE7\xFClebilir sonu\xE7 var m\u0131?", "Anahtar kelimeler eklendi mi?"]
       },
       {
         section: "2. Problem Tan\u0131m\u0131 ve Ama\xE7",
         limit_note: "0.5\u20131 sayfa",
         guidance: "G\xF6zlem, veri veya g\xFCvenilir kaynaklara dayanarak problemin \xF6nemini a\xE7\u0131klay\u0131n.",
-        starter_text: "Mevcut yakla\u015F\u0131mlarda kar\u015F\u0131la\u015F\u0131lan ba\u015Fl\u0131ca k\u0131s\u0131tlar \u015Funlard\u0131r: ... Projemizin temel amac\u0131: ...",
+        starter_text: `Konu oda\u011F\u0131 (${team.project_topic || cleanCategory}) \xE7er\xE7evesinde mevcut k\u0131s\u0131tlar \u015Funlard\u0131r: ... Projemizin temel amac\u0131: ${team.project_purpose || "..."}`,
         checklist: ["Benzer \xE7al\u0131\u015Fmalar incelendi mi?", "Kaynak atf\u0131 yap\u0131ld\u0131 m\u0131?"]
       },
       {
@@ -2670,10 +3048,16 @@ async function generateTeamRoadmap(params) {
     };
   }).filter((x) => x !== null);
   const safeNotes = scrubPII(String(params.customNotes || "")).cleaned.slice(0, 600);
+  const safeTitle = scrubPII(String(params.team.project_title || "")).cleaned.slice(0, 180);
+  const safePurpose = scrubPII(String(params.team.project_purpose || "")).cleaned.slice(0, 400);
+  const safeTopic = scrubPII(String(params.team.project_topic || "")).cleaned.slice(0, 260);
   const prompt = `Sen deneyimli bir proje dan\u0131\u015Fman \xF6\u011Fretmenisin. Onaylanm\u0131\u015F bir \xF6\u011Frenci tak\u0131m\u0131 i\xE7in **${cleanName} (${cleanCategory})** yar\u0131\u015Fmas\u0131/konferans\u0131na \xF6zel detayl\u0131, uygulanabilir ve \xF6\u011Fretmen/\xF6\u011Frenci dostu bir **yol haritas\u0131**, **her \xF6\u011Frencinin s\u0131ras\u0131yla ne yapaca\u011F\u0131 ve ne ara\u015Ft\u0131raca\u011F\u0131** listesi ve **format\u0131na uygun \xF6n de\u011Ferlendirme \u015Fablonu** haz\u0131rla.
 
 TAKIM (ANON\u0130M):
 - Tak\u0131m Ad\u0131: ${params.team.team_name}
+${safeTitle ? `- Proje Ba\u015Fl\u0131\u011F\u0131: ${safeTitle}` : ""}
+${safeTopic ? `- Proje Konusu: ${safeTopic}` : ""}
+${safePurpose ? `- Proje Amac\u0131: ${safePurpose}` : ""}
 - Kademe: ${params.team.grade_band}
 - Uyum Puan\u0131: %${params.team.shared_vision_score}
 - E\u015Fle\u015Ftirme Gerek\xE7esi: ${scrubPII(params.team.rationale).cleaned.slice(0, 500)}
@@ -2860,16 +3244,155 @@ Beklenen JSON yap\u0131s\u0131:
   }
 }
 
+// server/teamBuilder.ts
+import crypto5 from "node:crypto";
+var DEFAULT_TOPICS_BY_TRACK = {
+  Teknofest: [
+    {
+      title: "Ak\u0131ll\u0131 \xC7evre ve Afet Erken Uyar\u0131 Sistemi",
+      topic: "Nesnelerin \u0130nterneti ve Yapay Zeka Tabanl\u0131 Erken Tespit",
+      purpose: "Afet ve \xE7evre risklerini sens\xF6r verileriyle ger\xE7ek zamanl\u0131 analiz ederek erken uyar\u0131 \xFCretmek."
+    },
+    {
+      title: "Otonom G\xF6rev ve G\xF6r\xFCnt\xFC \u0130\u015Fleme Platformu",
+      topic: "G\xF6m\xFCl\xFC Sistemler ve Bilgisayarl\u0131 G\xF6r\xFC",
+      purpose: "Zorlu saha ko\u015Fullar\u0131nda insan m\xFCdahalesini azaltan g\xFCvenli ve mod\xFCler bir otonom \xE7\xF6z\xFCm geli\u015Ftirmek."
+    }
+  ],
+  T\u00DCB\u0130TAK: [
+    {
+      title: "S\xFCrd\xFCr\xFClebilir Malzeme ve Veri Analizi \xC7al\u0131\u015Fmas\u0131",
+      topic: "\xC7evre Bilimleri ve \u0130statistiksel Modelleme",
+      purpose: "Do\u011Fal veya at\u0131k kaynaklar\u0131n yeniden de\u011Ferlendirilmesini deneysel veriler ve tahmin modelleriyle do\u011Frulamak."
+    }
+  ],
+  B\u0130LSEM: [
+    {
+      title: "Okul ve Kent Ya\u015Fam\u0131 \u0130\xE7in Ak\u0131ll\u0131 Tasar\u0131m",
+      topic: "Enerji Verimlili\u011Fi ve G\xFCnl\xFCk Ya\u015Fam Teknolojileri",
+      purpose: "\xD6\u011Frencilerin ve toplumun g\xFCnl\xFCk ya\u015Famda kar\u015F\u0131la\u015Ft\u0131\u011F\u0131 somut bir soruna \xF6l\xE7\xFClebilir, s\xFCrd\xFCr\xFClebilir bir prototip \xFCretmek."
+    }
+  ]
+};
+function shortTitleFromTopic(topic) {
+  const words = topic.replace(/[^\p{L}\p{N}\s-]/gu, " ").trim().split(/\s+/).filter((w) => w.length > 2).slice(0, 4);
+  if (words.length === 0) return "Yenilik\xE7i Proje";
+  return words.map((w) => w[0].toLocaleUpperCase("tr-TR") + w.slice(1)).join(" ");
+}
+function buildManualTeamRecord(params) {
+  const { store, permittedStudents, input } = params;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const permittedMap = new Map(permittedStudents.map((s) => [s.id, s]));
+  const explicitIds = Array.isArray(input.member_ids) ? Array.from(
+    new Set(
+      input.member_ids.map((id) => String(id).trim()).filter((id) => permittedMap.has(id))
+    )
+  ) : [];
+  let chosenStudents = explicitIds.map((id) => permittedMap.get(id)).filter(Boolean);
+  let autoPickedCount = 0;
+  if (chosenStudents.length === 0 && input.member_ids === void 0) {
+    const assignedIds = /* @__PURE__ */ new Set();
+    for (const t of store.teams) {
+      for (const mid of t.member_ids) assignedIds.add(mid);
+    }
+    const unmatchedPermitted = permittedStudents.filter((s) => !assignedIds.has(s.id));
+    if (unmatchedPermitted.length > 0) {
+      const targetTrack = input.track || unmatchedPermitted[0].filter_payload.track;
+      const targetGrade = input.grade_band || unmatchedPermitted[0].filter_payload.grade_band;
+      const pool = unmatchedPermitted.filter(
+        (s) => s.filter_payload.track === targetTrack && s.filter_payload.grade_band === targetGrade
+      );
+      const source = pool.length > 0 ? pool : unmatchedPermitted;
+      const seenRoles = /* @__PURE__ */ new Set();
+      const picked = [];
+      for (const s of source) {
+        if (picked.length >= 3) break;
+        const primaryRole = s.filter_payload.role_preferences[0] || "Ara\u015Ft\u0131rma";
+        if (!seenRoles.has(primaryRole) || picked.length < 2) {
+          seenRoles.add(primaryRole);
+          picked.push(s);
+        }
+      }
+      chosenStudents = picked;
+      autoPickedCount = picked.length;
+    }
+  }
+  const primaryStudent = chosenStudents[0];
+  const track = input.track || primaryStudent?.filter_payload.track || "Teknofest";
+  const gradeBand = input.grade_band || primaryStudent?.filter_payload.grade_band || "Lise";
+  const rawTitle = String(input.project_title || "").trim().slice(0, 180);
+  const rawTopic = String(input.project_topic || "").trim().slice(0, 300);
+  const rawPurpose = String(input.project_purpose || "").trim().slice(0, 800);
+  const rawTeamName = String(input.team_name || "").trim().slice(0, 120);
+  const studentIdeaSeed = primaryStudent?.raw_vector_text_fields?.project_idea || primaryStudent?.vector_text_fields?.project_idea || "";
+  const presets = DEFAULT_TOPICS_BY_TRACK[track] || DEFAULT_TOPICS_BY_TRACK.Teknofest;
+  const fallbackPreset = presets[store.teams.length % presets.length];
+  const projectTopic = rawTopic || (rawTitle ? `${rawTitle} kapsam\u0131nda uygulama ve do\u011Frulama` : "") || (rawPurpose ? "Belirlenen proje amac\u0131 do\u011Frultusunda Ar-Ge ve prototip geli\u015Ftirme" : "") || (studentIdeaSeed ? studentIdeaSeed.slice(0, 180) : fallbackPreset.topic);
+  const projectTitle = rawTitle || (rawTopic ? shortTitleFromTopic(rawTopic) : "") || (rawPurpose ? shortTitleFromTopic(rawPurpose) : "") || (studentIdeaSeed ? shortTitleFromTopic(studentIdeaSeed) : fallbackPreset.title);
+  const projectPurpose = rawPurpose || `${projectTitle} \xE7al\u0131\u015Fmas\u0131 ile ${projectTopic.toLocaleLowerCase("tr-TR")} alan\u0131nda \xF6l\xE7\xFClebilir ve uygulanabilir bir \xE7\xF6z\xFCm geli\u015Ftirmek.`;
+  const teamName = rawTeamName || `${shortTitleFromTopic(rawTopic || projectTitle)} Tak\u0131m\u0131` || `${track} Proje Tak\u0131m\u0131 ${store.teams.length + 1}`;
+  const roles = {};
+  const memberAnonMap = {};
+  const usedRoles = /* @__PURE__ */ new Set();
+  const fallbackRoleOrder = ["Yaz\u0131l\u0131m", "Ara\u015Ft\u0131rma", "Donan\u0131m", "Tasar\u0131m", "Sunum"];
+  for (const stu of chosenStudents) {
+    const requestedRole = input.roles?.[stu.id]?.trim();
+    let assigned = requestedRole || stu.filter_payload.role_preferences.find((r) => !usedRoles.has(r));
+    if (!assigned) {
+      assigned = stu.filter_payload.role_preferences[0] || fallbackRoleOrder.find((r) => !usedRoles.has(r)) || "Ara\u015Ft\u0131rma";
+    }
+    usedRoles.add(assigned);
+    roles[stu.id] = assigned;
+    memberAnonMap[stu.id] = stu.filter_payload.anon_id;
+  }
+  if (chosenStudents.length > 0) {
+    const chosenSet = new Set(chosenStudents.map((s) => s.id));
+    for (const existing of store.teams) {
+      existing.member_ids = existing.member_ids.filter((id) => !chosenSet.has(id));
+      for (const sid of chosenSet) {
+        delete existing.roles[sid];
+      }
+    }
+    store.teams = store.teams.filter((t) => t.member_ids.length > 0 || t.job_id === "manual");
+    store.unmatched_student_ids = store.unmatched_student_ids.filter((id) => !chosenSet.has(id));
+  }
+  const memberCount = chosenStudents.length;
+  const distinctRoleCount = new Set(Object.values(roles)).size;
+  const score = memberCount === 0 ? 80 : Math.min(98, 76 + distinctRoleCount * 6 + (rawTopic || rawTitle || rawPurpose ? 6 : 0));
+  const rationale = memberCount > 0 ? `${teamName}, "${projectTitle}" ba\u015Fl\u0131kl\u0131 \xE7al\u0131\u015Fma i\xE7in ${memberCount} \xFCyeyle (${Array.from(usedRoles).join(", ")}) \xF6zel olarak olu\u015Fturuldu. Ama\xE7: ${projectPurpose}` : `${teamName}, "${projectTitle}" projesi i\xE7in haz\u0131rlanm\u0131\u015F \xE7ekirdek tak\u0131m tasla\u011F\u0131d\u0131r. Tak\u0131m havuzundan veya do\u011Frudan listeden \xFCye ekleyebilirsiniz.`;
+  const team = {
+    id: `team_man_${crypto5.randomBytes(4).toString("hex")}`,
+    job_id: "manual",
+    team_name: teamName,
+    project_title: projectTitle,
+    project_purpose: projectPurpose,
+    project_topic: projectTopic,
+    track,
+    grade_band: gradeBand,
+    shared_vision_score: score,
+    roles,
+    member_ids: chosenStudents.map((s) => s.id),
+    member_anon_map: memberAnonMap,
+    rationale,
+    status: input.auto_approve ? "approved" : "proposed",
+    created_at: now,
+    updated_at: now,
+    rag_titles: []
+  };
+  store.teams.unshift(team);
+  return { team, autoPickedCount };
+}
+
 // server/updater.ts
 import { execFile } from "node:child_process";
-import crypto5 from "node:crypto";
-import fs2 from "node:fs";
-import path3 from "node:path";
+import crypto6 from "node:crypto";
+import fs3 from "node:fs";
+import path4 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
-var PROJECT_ROOT2 = path3.resolve(process.cwd());
-var UPDATE_CONFIG_PATH = path3.join(PROJECT_ROOT2, ".update-config.json");
-var DEPS_HASH_PATH = path3.join(PROJECT_ROOT2, ".deps-hash");
+var PROJECT_ROOT2 = path4.resolve(process.cwd());
+var UPDATE_CONFIG_PATH = path4.join(PROJECT_ROOT2, ".update-config.json");
+var DEPS_HASH_PATH = path4.join(PROJECT_ROOT2, ".deps-hash");
 var UPDATE_RESTART_EXIT_CODE = 75;
 function validateGitRemoteUrl(rawUrl) {
   const trimmed = (rawUrl || "").trim();
@@ -2903,29 +3426,29 @@ function didDependenciesChange(changedFiles) {
   });
 }
 function computePackageJsonHash() {
-  const pkgPath = path3.join(PROJECT_ROOT2, "package.json");
-  const lockPath = path3.join(PROJECT_ROOT2, "package-lock.json");
-  const h = crypto5.createHash("sha256");
-  if (fs2.existsSync(pkgPath)) {
-    h.update(fs2.readFileSync(pkgPath));
+  const pkgPath = path4.join(PROJECT_ROOT2, "package.json");
+  const lockPath = path4.join(PROJECT_ROOT2, "package-lock.json");
+  const h = crypto6.createHash("sha256");
+  if (fs3.existsSync(pkgPath)) {
+    h.update(fs3.readFileSync(pkgPath));
   }
-  if (fs2.existsSync(lockPath)) {
-    h.update(fs2.readFileSync(lockPath));
+  if (fs3.existsSync(lockPath)) {
+    h.update(fs3.readFileSync(lockPath));
   }
   return h.digest("hex");
 }
 function saveDepsHash() {
   try {
-    fs2.writeFileSync(DEPS_HASH_PATH, computePackageJsonHash(), "utf8");
+    fs3.writeFileSync(DEPS_HASH_PATH, computePackageJsonHash(), "utf8");
   } catch {
   }
 }
 function readUpdatePreferences() {
-  if (!fs2.existsSync(UPDATE_CONFIG_PATH)) {
+  if (!fs3.existsSync(UPDATE_CONFIG_PATH)) {
     return { autoCheckOnLaunch: true, autoApplyOnLaunch: true };
   }
   try {
-    const raw = JSON.parse(fs2.readFileSync(UPDATE_CONFIG_PATH, "utf8"));
+    const raw = JSON.parse(fs3.readFileSync(UPDATE_CONFIG_PATH, "utf8"));
     return {
       autoCheckOnLaunch: raw.autoCheckOnLaunch !== false,
       autoApplyOnLaunch: raw.autoApplyOnLaunch !== false
@@ -2940,7 +3463,7 @@ function writeUpdatePreferences(prefs) {
     autoCheckOnLaunch: typeof prefs.autoCheckOnLaunch === "boolean" ? prefs.autoCheckOnLaunch : current.autoCheckOnLaunch,
     autoApplyOnLaunch: typeof prefs.autoApplyOnLaunch === "boolean" ? prefs.autoApplyOnLaunch : current.autoApplyOnLaunch
   };
-  fs2.writeFileSync(UPDATE_CONFIG_PATH, JSON.stringify(next, null, 2), "utf8");
+  fs3.writeFileSync(UPDATE_CONFIG_PATH, JSON.stringify(next, null, 2), "utf8");
   return next;
 }
 async function runCmd(cmd, args, timeoutMs = 12e4) {
@@ -3191,7 +3714,7 @@ var isProduction = process.env.NODE_ENV === "production";
 var app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", false);
-app.use(express.json({ limit: "6mb" }));
+app.use(express.json({ limit: "15mb" }));
 var upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
@@ -3270,6 +3793,16 @@ function requireAdmin(req, res, next) {
     if (req.staffUser?.role !== "admin") {
       return res.status(403).json({
         error: "Bu i\u015Flem yaln\u0131zca y\xF6netici (Admin) hesab\u0131 taraf\u0131ndan yap\u0131labilir."
+      });
+    }
+    next();
+  });
+}
+function requireStaffOrAdmin(req, res, next) {
+  requireAuth(req, res, () => {
+    if (req.staffUser?.role === "student") {
+      return res.status(403).json({
+        error: "Bu i\u015Flem yaln\u0131zca \xF6\u011Fretmen, idari personel veya y\xF6netici hesaplar\u0131 i\xE7indir."
       });
     }
     next();
@@ -3361,6 +3894,9 @@ function buildTeamViews(viewMode, user) {
       id: t.id,
       job_id: t.job_id,
       team_name: t.team_name,
+      project_title: t.project_title,
+      project_purpose: t.project_purpose,
+      project_topic: t.project_topic,
       track: t.track,
       grade_band: t.grade_band,
       shared_vision_score: t.shared_vision_score,
@@ -3378,7 +3914,7 @@ function buildTeamViews(viewMode, user) {
   for (const t of store.teams) {
     for (const id of t.member_ids) assignedSet.add(id);
   }
-  const unmatched = permittedStudents.filter((s) => !assignedSet.has(s.id)).map((s) => {
+  const unmatched = user.role === "student" ? [] : permittedStudents.filter((s) => !assignedSet.has(s.id)).map((s) => {
     const masked = maskTurkishName(s.private_vault.real_name);
     return {
       id: s.id,
@@ -3531,14 +4067,24 @@ app.get("/api/admin/staff", requireAdmin, (_req, res) => {
       imported_at: f.imported_at
     }))
   ];
-  res.json({ staff, datasets });
+  const studentsSummary = store.students.map((s) => ({
+    id: s.id,
+    real_name: s.private_vault.real_name,
+    anon_id: s.filter_payload.anon_id,
+    grade_band: s.filter_payload.grade_band,
+    track: s.filter_payload.track
+  }));
+  res.json({ staff, datasets, students: studentsSummary });
 });
 app.post("/api/admin/staff", requireAdmin, (req, res) => {
   const username = String(req.body?.username || "").trim();
   const displayName = String(req.body?.display_name || username).trim();
   const password = String(req.body?.password || "");
-  const allowAllFiles = Boolean(req.body?.allow_all_files);
-  const allowedFileIds = Array.isArray(req.body?.allowed_file_ids) ? req.body.allowed_file_ids.map((x) => String(x)) : [];
+  const requestedRole = String(req.body?.role || "client").trim();
+  const role = requestedRole === "student" ? "student" : "client";
+  const linkedStudentId = role === "student" && req.body?.linked_student_id ? String(req.body.linked_student_id).trim() || void 0 : void 0;
+  const allowAllFiles = role === "student" ? false : Boolean(req.body?.allow_all_files);
+  const allowedFileIds = role === "student" ? [] : Array.isArray(req.body?.allowed_file_ids) ? req.body.allowed_file_ids.map((x) => String(x)) : [];
   if (username.length < 2 || username.length > 48) {
     return res.status(400).json({ error: "Kullan\u0131c\u0131 ad\u0131 2\u201348 karakter olmal\u0131d\u0131r." });
   }
@@ -3553,10 +4099,11 @@ app.post("/api/admin/staff", requireAdmin, (req, res) => {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const account = {
-    id: `staff_${crypto6.randomBytes(4).toString("hex")}`,
+    id: `staff_${crypto7.randomBytes(4).toString("hex")}`,
     username,
     display_name: displayName.slice(0, 80) || username,
-    role: "client",
+    role,
+    linked_student_id: linkedStudentId,
     password_hash: hashPassword(password),
     allowed_file_ids: allowedFileIds,
     allow_all_files: allowAllFiles,
@@ -3573,10 +4120,20 @@ app.put("/api/admin/staff/:staffId", requireAdmin, (req, res) => {
   const store = getStore();
   const account = store.staff.find((s) => s.id === req.params.staffId);
   if (!account) {
-    return res.status(404).json({ error: "Personel hesab\u0131 bulunamad\u0131." });
+    return res.status(404).json({ error: "Hesap bulunamad\u0131." });
   }
   if (typeof req.body?.display_name === "string" && req.body.display_name.trim()) {
     account.display_name = req.body.display_name.trim().slice(0, 80);
+  }
+  if (req.body?.role === "student" || req.body?.role === "client") {
+    account.role = req.body.role;
+    if (account.role === "student") {
+      account.allow_all_files = false;
+      account.allowed_file_ids = [];
+    }
+  }
+  if (req.body?.linked_student_id !== void 0) {
+    account.linked_student_id = String(req.body.linked_student_id || "").trim() || void 0;
   }
   if (typeof req.body?.password === "string" && req.body.password.length > 0) {
     if (req.body.password.length < 4) {
@@ -3584,11 +4141,13 @@ app.put("/api/admin/staff/:staffId", requireAdmin, (req, res) => {
     }
     account.password_hash = hashPassword(req.body.password);
   }
-  if (typeof req.body?.allow_all_files === "boolean") {
-    account.allow_all_files = req.body.allow_all_files;
-  }
-  if (Array.isArray(req.body?.allowed_file_ids)) {
-    account.allowed_file_ids = req.body.allowed_file_ids.map((x) => String(x));
+  if (account.role !== "student") {
+    if (typeof req.body?.allow_all_files === "boolean") {
+      account.allow_all_files = req.body.allow_all_files;
+    }
+    if (Array.isArray(req.body?.allowed_file_ids)) {
+      account.allowed_file_ids = req.body.allowed_file_ids.map((x) => String(x));
+    }
   }
   account.updated_at = (/* @__PURE__ */ new Date()).toISOString();
   saveStore(store);
@@ -3679,6 +4238,74 @@ app.get("/api/admin/backup-payload", requireAdmin, (_req, res) => {
     candidates,
     teams,
     presence
+  });
+});
+app.get("/api/sync/export-vault", requireAdmin, (_req, res) => {
+  const store = getStore();
+  res.json({
+    vaultPayload: {
+      version: store.version,
+      admin_username: store.admin_username,
+      admin_credential_hash: store.admin_credential_hash,
+      staff: store.staff,
+      students: store.students,
+      imported_files: store.imported_files,
+      regulations: store.regulations,
+      rules: store.rules,
+      teams: store.teams,
+      unmatched_student_ids: store.unmatched_student_ids,
+      institution_codes: store.institution_codes,
+      chat_sessions: store.chat_sessions,
+      generated_docs: store.generated_docs,
+      jobs: []
+    },
+    summaryHint: `${store.students.length} \xF6\u011Frenci \xB7 ${store.teams.length} tak\u0131m \xB7 ${store.staff.length} hesap`
+  });
+});
+app.post("/api/sync/restore-vault", (req, res) => {
+  const store = getStore();
+  const envAdmin = getEnvAdminConfig();
+  const hasClaimedAdmin = Boolean(store.admin_credential_hash && store.admin_username);
+  const needsSetup = !envAdmin && !hasClaimedAdmin;
+  if (!needsSetup) {
+    const token = extractBearerToken(req);
+    const session = getSessionByToken(token);
+    const user = session ? resolveUserFromId(session.userId) : null;
+    if (!user || user.role !== "admin") {
+      return res.status(403).json({
+        error: "Mevcut \xE7al\u0131\u015Fma alan\u0131n\u0131n \xFCzerine geri y\xFCkleme yaln\u0131zca y\xF6netici taraf\u0131ndan yap\u0131labilir."
+      });
+    }
+  }
+  const candidate = req.body?.vaultPayload;
+  if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.students)) {
+    return res.status(400).json({ error: "Ge\xE7ersiz veya bozuk yedek paketi." });
+  }
+  const restored = replaceStore({
+    version: Number(candidate.version) || 1,
+    students: candidate.students,
+    imported_files: Array.isArray(candidate.imported_files) ? candidate.imported_files : [],
+    regulations: Array.isArray(candidate.regulations) ? candidate.regulations : store.regulations,
+    rules: candidate.rules || store.rules,
+    teams: Array.isArray(candidate.teams) ? candidate.teams : [],
+    unmatched_student_ids: Array.isArray(candidate.unmatched_student_ids) ? candidate.unmatched_student_ids : [],
+    jobs: [],
+    institution_codes: candidate.institution_codes || {},
+    staff: Array.isArray(candidate.staff) ? candidate.staff : [],
+    chat_sessions: Array.isArray(candidate.chat_sessions) ? candidate.chat_sessions : [],
+    generated_docs: Array.isArray(candidate.generated_docs) ? candidate.generated_docs : [],
+    admin_username: candidate.admin_username,
+    admin_credential_hash: candidate.admin_credential_hash
+  });
+  clearAllSessions();
+  res.json({
+    ok: true,
+    restoredAdminUsername: restored.admin_username || envAdmin?.username || "Admin",
+    counts: {
+      students: restored.students.length,
+      teams: restored.teams.length,
+      staff: restored.staff.length
+    }
   });
 });
 app.get("/api/health", requireAuth, (req, res) => {
@@ -3894,7 +4521,7 @@ app.delete("/api/students/imports/:importId", requireAdmin, (req, res) => {
     remainingStudents: store.students.length
   });
 });
-app.post("/api/students", requireAuth, (req, res) => {
+app.post("/api/students", requireStaffOrAdmin, (req, res) => {
   try {
     const body = req.body || {};
     const realName = String(body.real_name || "").replace(/\s+/g, " ").trim();
@@ -3920,7 +4547,7 @@ app.post("/api/students", requireAuth, (req, res) => {
     });
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
-      id: `stu_${crypto6.randomBytes(4).toString("hex")}`,
+      id: `stu_${crypto7.randomBytes(4).toString("hex")}`,
       is_demo: false,
       created_at: now,
       updated_at: now,
@@ -4099,14 +4726,14 @@ app.delete("/api/students/:id/document", requireAuth, (req, res) => {
   saveStore(store);
   res.json({ student: formatStudentForClient(student) });
 });
-app.post("/api/students/import", requireAuth, (req, res) => {
+app.post("/api/students/import", requireStaffOrAdmin, (req, res) => {
   try {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     if (rows.length === 0) {
       return res.status(400).json({ error: "\u0130\xE7e aktar\u0131lacak ge\xE7erli sat\u0131r bulunamad\u0131." });
     }
     const rawFileName = String(req.body?.file_name || "").trim();
-    const safeFileName = rawFileName ? path4.basename(rawFileName.replace(/\\/g, "/")).slice(0, 140) || "ice-aktarim.csv" : "ice-aktarim.csv";
+    const safeFileName = rawFileName ? path5.basename(rawFileName.replace(/\\/g, "/")).slice(0, 140) || "ice-aktarim.csv" : "ice-aktarim.csv";
     const store = getStore();
     const usedAnon = new Set(store.students.map((s) => s.filter_payload.anon_id));
     const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -4128,7 +4755,7 @@ app.post("/api/students/import", requireAuth, (req, res) => {
         institutionName
       });
       totalPiiWarnings += warnings.length;
-      const studentId = `stu_${crypto6.randomBytes(4).toString("hex")}`;
+      const studentId = `stu_${crypto7.randomBytes(4).toString("hex")}`;
       createdStudentIds.push(studentId);
       store.students.push({
         id: studentId,
@@ -4160,7 +4787,7 @@ app.post("/api/students/import", requireAuth, (req, res) => {
     }
     let importedFile = null;
     if (importedCount > 0) {
-      const importId = `imp_${crypto6.randomBytes(4).toString("hex")}`;
+      const importId = `imp_${crypto7.randomBytes(4).toString("hex")}`;
       importedFile = {
         id: importId,
         file_name: safeFileName,
@@ -4230,7 +4857,7 @@ app.post("/api/regulations", requireAuth, upload.single("file"), async (req, res
     const title = String(req.body?.title || sourceFileName || "Yeni Y\xF6netmelik").trim();
     const trackRaw = String(req.body?.track || "Genel").trim();
     const track = trackRaw === "Genel" ? "Genel" : sanitizeTrack(trackRaw);
-    const regId = `reg_${crypto6.randomBytes(4).toString("hex")}`;
+    const regId = `reg_${crypto7.randomBytes(4).toString("hex")}`;
     const chunks = chunkRegulationText(regId, text, 500, 800);
     const doc = {
       id: regId,
@@ -4284,14 +4911,14 @@ app.put("/api/rules", requireAdmin, (req, res) => {
   saveStore(store);
   res.json({ rules });
 });
-app.get("/api/matching/preview", requireAuth, (_req, res) => {
+app.get("/api/matching/preview", requireStaffOrAdmin, (_req, res) => {
   res.json({
     batches: previewMatchingBatches(),
     provider: getActiveProvider(),
     queue: getQueueStatus()
   });
 });
-app.post("/api/matching/run", requireAuth, (_req, res) => {
+app.post("/api/matching/run", requireStaffOrAdmin, (_req, res) => {
   try {
     const job = enqueueMatchingJob();
     res.status(202).json({ job });
@@ -4299,7 +4926,7 @@ app.post("/api/matching/run", requireAuth, (_req, res) => {
     res.status(400).json({ error: err instanceof Error ? err.message : "E\u015Fle\u015Ftirme ba\u015Flat\u0131lamad\u0131." });
   }
 });
-app.get("/api/matching/jobs", requireAuth, (_req, res) => {
+app.get("/api/matching/jobs", requireStaffOrAdmin, (_req, res) => {
   const store = getStore();
   res.json({ jobs: store.jobs, queue: getQueueStatus() });
 });
@@ -4317,7 +4944,40 @@ app.get("/api/teams", requireAuth, (req, res) => {
     ...buildTeamViews(viewMode, req.staffUser)
   });
 });
-app.patch("/api/teams/:teamId", requireAuth, (req, res) => {
+app.post("/api/teams/manual", requireStaffOrAdmin, (req, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser;
+    const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+    const body = req.body || {};
+    const { team, autoPickedCount } = buildManualTeamRecord({
+      store,
+      permittedStudents,
+      input: {
+        team_name: typeof body.team_name === "string" ? body.team_name : void 0,
+        member_ids: Array.isArray(body.member_ids) ? body.member_ids : void 0,
+        roles: body.roles && typeof body.roles === "object" ? body.roles : void 0,
+        project_title: typeof body.project_title === "string" ? body.project_title : void 0,
+        project_purpose: typeof body.project_purpose === "string" ? body.project_purpose : void 0,
+        project_topic: typeof body.project_topic === "string" ? body.project_topic : void 0,
+        track: body.track ? sanitizeTrack(body.track) : void 0,
+        grade_band: body.grade_band ? sanitizeGradeBand(body.grade_band) : void 0,
+        auto_approve: Boolean(body.auto_approve)
+      }
+    });
+    saveStore(store);
+    const viewMode = body.view === "anon" || body.view === "local" ? body.view : "masked";
+    res.status(201).json({
+      ok: true,
+      createdTeamId: team.id,
+      autoPickedCount,
+      ...buildTeamViews(viewMode, user)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Tak\u0131m olu\u015Fturulamad\u0131." });
+  }
+});
+app.patch("/api/teams/:teamId", requireStaffOrAdmin, (req, res) => {
   const store = getStore();
   const user = req.staffUser;
   const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
@@ -4368,6 +5028,20 @@ app.patch("/api/teams/:teamId", requireAuth, (req, res) => {
       team.team_name = name;
       team.updated_at = now;
     }
+  } else if (action === "update_project") {
+    if (typeof req.body?.team_name === "string" && req.body.team_name.trim()) {
+      team.team_name = req.body.team_name.trim().slice(0, 120);
+    }
+    if (typeof req.body?.project_title === "string") {
+      team.project_title = req.body.project_title.trim().slice(0, 180);
+    }
+    if (typeof req.body?.project_purpose === "string") {
+      team.project_purpose = req.body.project_purpose.trim().slice(0, 800);
+    }
+    if (typeof req.body?.project_topic === "string") {
+      team.project_topic = req.body.project_topic.trim().slice(0, 300);
+    }
+    team.updated_at = now;
   } else {
     return res.status(400).json({ error: "Desteklenmeyen tak\u0131m i\u015Flemi." });
   }
@@ -4375,7 +5049,7 @@ app.patch("/api/teams/:teamId", requireAuth, (req, res) => {
   const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
   res.json({ ok: true, ...buildTeamViews(viewMode, user) });
 });
-app.post("/api/teams/:teamId/roadmap", requireAuth, async (req, res) => {
+app.post("/api/teams/:teamId/roadmap", requireStaffOrAdmin, async (req, res) => {
   try {
     const store = getStore();
     const user = req.staffUser;
@@ -4390,8 +5064,8 @@ app.post("/api/teams/:teamId/roadmap", requireAuth, async (req, res) => {
         error: "S\xFCreden tasarruf etmek i\xE7in yol haritas\u0131 yaln\u0131zca onaylanan tak\u0131mlar i\xE7in \xFCretilir."
       });
     }
-    const competitionName = String(req.body?.competition_name || team.track).trim();
-    const category = String(req.body?.category || team.grade_band).trim();
+    const competitionName = String(req.body?.competition_name || team.roadmap?.competition_name || team.track).trim();
+    const category = String(req.body?.category || team.roadmap?.category || team.grade_band).trim();
     const customNotes = String(req.body?.custom_notes || "").trim();
     const studentsById = new Map(store.students.map((s) => [s.id, s]));
     const roadmap = await generateTeamRoadmap({
@@ -4410,6 +5084,32 @@ app.post("/api/teams/:teamId/roadmap", requireAuth, async (req, res) => {
     res.status(500).json({
       error: err instanceof Error ? err.message : "Yol haritas\u0131 olu\u015Fturulamad\u0131."
     });
+  }
+});
+app.get("/api/teams/:teamId/roadmap/pdf", requireAuth, async (req, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser;
+    const viewParam = String(req.query.view || "masked");
+    const viewMode = viewParam === "anon" || viewParam === "local" ? viewParam : "masked";
+    const { teams } = buildTeamViews(viewMode, user);
+    const teamView = teams.find((t) => t.id === req.params.teamId);
+    if (!teamView) {
+      return res.status(404).json({ error: "Tak\u0131m bulunamad\u0131 veya eri\u015Fim yetkiniz yok." });
+    }
+    if (!teamView.roadmap) {
+      return res.status(400).json({ error: "Bu tak\u0131m i\xE7in hen\xFCz olu\u015Fturulmu\u015F yol haritas\u0131 yok." });
+    }
+    const docRecord = buildRoadmapDocument(teamView, teamView.roadmap, user.id);
+    const pdfBuffer = await generateDocumentPdfBuffer(docRecord);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${sanitizePdfFilename(docRecord.file_name)}"`
+    );
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "PDF olu\u015Fturulamad\u0131." });
   }
 });
 app.get("/api/teams/export", requireAuth, (req, res) => {
@@ -4519,12 +5219,94 @@ app.get("/api/teams/export", requireAuth, (req, res) => {
   );
   res.send(csv);
 });
+function createWelcomeMessage(user, studentCount, teamCount) {
+  const scopeText = user.role === "student" ? `kay\u0131tl\u0131 oldu\u011Funuz ${teamCount} tak\u0131m\u0131 inceleyebilir, projeniz ve rapor \u015Fablonlar\u0131n\u0131z hakk\u0131nda rehberlik ve PDF \xE7\u0131kt\u0131 alabilirsiniz.` : `eri\u015Fim izniniz olan ${studentCount} \xF6\u011Frenci ve ${teamCount} tak\u0131m\u0131 inceleyip proje, rol veya yol haritas\u0131 d\xFCzenleme \xF6nerileri ile PDF raporlar haz\u0131rlayabilirim. Ham \xF6\u011Frenci kay\u0131tlar\u0131 ise g\xFCvenlik gere\u011Fi kilitlidir.`;
+  return {
+    id: `welcome_${crypto7.randomBytes(3).toString("hex")}`,
+    role: "assistant",
+    content: `Merhaba ${user.display_name}! Ben Tunga AI Asistan. Normal bir sohbet asistan\u0131 olarak her konuda destek olabilirim; ayr\u0131ca ${scopeText}`,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+app.get("/api/assistant/sessions", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = req.staffUser;
+  const sessionsList = store.chat_sessions.filter((s) => s.user_id === user.id).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  res.json({ sessions: sessionsList });
+});
+app.post("/api/assistant/sessions", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = req.staffUser;
+  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const title = String(req.body?.title || "Yeni Sohbet").trim().slice(0, 80) || "Yeni Sohbet";
+  const newSession = {
+    id: `chat_${crypto7.randomBytes(5).toString("hex")}`,
+    user_id: user.id,
+    title,
+    created_at: now,
+    updated_at: now,
+    messages: [createWelcomeMessage(user, permittedStudents.length, permittedTeams.length)]
+  };
+  store.chat_sessions.unshift(newSession);
+  const userSessions = store.chat_sessions.filter((s) => s.user_id === user.id);
+  if (userSessions.length > 30) {
+    const keepIds = new Set(userSessions.slice(0, 30).map((s) => s.id));
+    store.chat_sessions = store.chat_sessions.filter(
+      (s) => s.user_id !== user.id || keepIds.has(s.id)
+    );
+  }
+  saveStore(store);
+  res.status(201).json({ session: newSession });
+});
+app.delete("/api/assistant/sessions/:sessionId", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = req.staffUser;
+  const target = store.chat_sessions.find((s) => s.id === req.params.sessionId);
+  if (!target) return res.status(404).json({ error: "Sohbet bulunamad\u0131." });
+  if (target.user_id !== user.id) {
+    return res.status(403).json({ error: "Bu sohbet ge\xE7mi\u015Fini silme yetkiniz yok." });
+  }
+  store.chat_sessions = store.chat_sessions.filter((s) => s.id !== req.params.sessionId);
+  saveStore(store);
+  res.json({ ok: true });
+});
+app.post("/api/assistant/proposal-status", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = req.staffUser;
+  const sessionId = String(req.body?.session_id || "");
+  const messageId = String(req.body?.message_id || "");
+  const status = req.body?.status;
+  const systemNote = typeof req.body?.system_note === "string" ? req.body.system_note.trim() : "";
+  const session = store.chat_sessions.find(
+    (s) => s.id === sessionId && s.user_id === user.id
+  );
+  if (session) {
+    const msg = session.messages.find((m) => m.id === messageId);
+    if (msg && status) {
+      msg.proposal_status = status;
+    }
+    if (systemNote) {
+      session.messages.push({
+        id: `sys_${crypto7.randomBytes(4).toString("hex")}`,
+        role: "assistant",
+        content: systemNote,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+    session.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+    saveStore(store);
+  }
+  res.json({ ok: true, session: session || null });
+});
 app.post("/api/assistant/chat", requireAuth, async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
     if (!message) {
       return res.status(400).json({ error: "Mesaj bo\u015F olamaz." });
     }
+    const sessionId = typeof req.body?.session_id === "string" ? req.body.session_id.trim() : "";
     const history = Array.isArray(req.body?.history) ? req.body.history.filter((h) => h && typeof h === "object").map((h) => ({
       role: h.role === "assistant" ? "assistant" : "user",
       content: String(h.content || "").slice(0, 1200)
@@ -4545,54 +5327,176 @@ app.post("/api/assistant/chat", requireAuth, async (req, res) => {
       permittedTeams,
       rules: store.rules
     });
-    res.json(result);
+    let docRef = null;
+    if (result.document) {
+      store.generated_docs.unshift(result.document);
+      if (store.generated_docs.length > 80) {
+        store.generated_docs = store.generated_docs.slice(0, 80);
+      }
+      docRef = {
+        id: result.document.id,
+        title: result.document.title,
+        file_name: result.document.file_name,
+        doc_type: result.document.doc_type,
+        team_id: result.document.team_id,
+        created_at: result.document.created_at
+      };
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const userMsg = {
+      id: `u_${crypto7.randomBytes(4).toString("hex")}`,
+      role: "user",
+      content: message,
+      created_at: now
+    };
+    const assistantMsg = {
+      id: `a_${crypto7.randomBytes(4).toString("hex")}`,
+      role: "assistant",
+      content: result.reply,
+      created_at: (/* @__PURE__ */ new Date()).toISOString(),
+      proposal: result.proposal,
+      proposal_status: result.proposal ? "pending" : void 0,
+      document_ref: docRef
+    };
+    let activeSession = sessionId ? store.chat_sessions.find((s) => s.id === sessionId && s.user_id === user.id) : void 0;
+    if (!activeSession) {
+      activeSession = {
+        id: `chat_${crypto7.randomBytes(5).toString("hex")}`,
+        user_id: user.id,
+        title: message.slice(0, 52),
+        created_at: now,
+        updated_at: now,
+        messages: [
+          createWelcomeMessage(user, permittedStudents.length, permittedTeams.length),
+          userMsg,
+          assistantMsg
+        ]
+      };
+      store.chat_sessions.unshift(activeSession);
+    } else {
+      if (activeSession.title === "Yeni Sohbet") {
+        activeSession.title = message.slice(0, 52);
+      }
+      activeSession.messages.push(userMsg, assistantMsg);
+      activeSession.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    saveStore(store);
+    res.json({
+      reply: result.reply,
+      proposal: result.proposal,
+      document_ref: docRef,
+      provider: result.provider,
+      session: activeSession,
+      userMessageId: userMsg.id,
+      assistantMessageId: assistantMsg.id
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : "Asistan yan\u0131t \xFCretemedi."
     });
   }
 });
-app.post("/api/assistant/apply", requireAuth, (req, res) => {
-  const proposal = req.body?.proposal;
-  if (!proposal || typeof proposal !== "object") {
-    return res.status(400).json({ error: "Uygulanacak \xF6neri bulunamad\u0131." });
+app.get("/api/documents/:docId/pdf", requireAuth, async (req, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser;
+    const docRecord = store.generated_docs.find((d) => d.id === req.params.docId);
+    if (!docRecord) {
+      return res.status(404).json({ error: "PDF belgesi bulunamad\u0131." });
+    }
+    if (docRecord.user_id !== user.id && user.role !== "admin") {
+      return res.status(403).json({ error: "Bu belgeyi indirme yetkiniz yok." });
+    }
+    const pdfBuffer = await generateDocumentPdfBuffer(docRecord);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${sanitizePdfFilename(docRecord.file_name)}"`
+    );
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "PDF dosyas\u0131 olu\u015Fturulamad\u0131." });
   }
-  const store = getStore();
-  const user = req.staffUser;
-  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
-  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
-  const previousUnmatchedIds = [...store.unmatched_student_ids];
-  const applied = applyEditProposal(
-    store,
-    proposal,
-    new Set(permittedTeams.map((t) => t.id)),
-    new Set(permittedStudents.map((s) => s.id))
-  );
-  if (!applied.ok || !applied.previousTeamSnapshot || !applied.team) {
-    return res.status(400).json({ error: applied.error || "De\u011Fi\u015Fiklik uygulanamad\u0131." });
-  }
-  const undoId = `undo_${crypto6.randomBytes(5).toString("hex")}`;
-  undoEntries.set(undoId, {
-    id: undoId,
-    userId: user.id,
-    teamId: applied.team.id,
-    previousTeamSnapshot: applied.previousTeamSnapshot,
-    previousUnmatchedIds,
-    createdAt: Date.now()
-  });
-  if (undoEntries.size > 30) {
-    const oldestKey = undoEntries.keys().next().value;
-    if (oldestKey) undoEntries.delete(oldestKey);
-  }
-  saveStore(store);
-  const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
-  res.json({
-    ok: true,
-    undoId,
-    ...buildTeamViews(viewMode, user)
-  });
 });
-app.post("/api/assistant/undo", requireAuth, (req, res) => {
+app.post("/api/assistant/apply", requireStaffOrAdmin, async (req, res) => {
+  try {
+    const proposal = req.body?.proposal;
+    if (!proposal || typeof proposal !== "object") {
+      return res.status(400).json({ error: "Uygulanacak \xF6neri bulunamad\u0131." });
+    }
+    const store = getStore();
+    const user = req.staffUser;
+    const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+    const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+    const previousUnmatchedIds = [...store.unmatched_student_ids];
+    const applied = applyEditProposal(
+      store,
+      proposal,
+      new Set(permittedTeams.map((t) => t.id)),
+      new Set(permittedStudents.map((s) => s.id)),
+      user.role
+    );
+    if (!applied.ok || !applied.previousTeamSnapshot || !applied.team) {
+      return res.status(400).json({ error: applied.error || "De\u011Fi\u015Fiklik uygulanamad\u0131." });
+    }
+    let roadmapRegenerated = false;
+    if (applied.shouldRegenerateRoadmap && applied.team.status === "approved") {
+      const studentsById = new Map(store.students.map((s) => [s.id, s]));
+      const roadmap = await generateTeamRoadmap({
+        team: applied.team,
+        studentsById,
+        competitionName: applied.competitionNameOverride || applied.team.roadmap?.competition_name || applied.team.track,
+        category: applied.team.roadmap?.category || applied.team.grade_band,
+        customNotes: applied.customNotesOverride
+      });
+      applied.team.roadmap = roadmap;
+      applied.team.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+      roadmapRegenerated = true;
+    }
+    const undoId = `undo_${crypto7.randomBytes(5).toString("hex")}`;
+    undoEntries.set(undoId, {
+      id: undoId,
+      userId: user.id,
+      teamId: applied.team.id,
+      previousTeamSnapshot: applied.previousTeamSnapshot,
+      previousUnmatchedIds,
+      createdAt: Date.now()
+    });
+    if (undoEntries.size > 30) {
+      const oldestKey = undoEntries.keys().next().value;
+      if (oldestKey) undoEntries.delete(oldestKey);
+    }
+    const sessionId = typeof req.body?.session_id === "string" ? req.body.session_id : "";
+    const messageId = typeof req.body?.message_id === "string" ? req.body.message_id : "";
+    if (sessionId) {
+      const session = store.chat_sessions.find(
+        (s) => s.id === sessionId && s.user_id === user.id
+      );
+      if (session) {
+        const msg = session.messages.find((m) => m.id === messageId);
+        if (msg) msg.proposal_status = "accepted";
+        session.messages.push({
+          id: `sys_${crypto7.randomBytes(4).toString("hex")}`,
+          role: "assistant",
+          content: roadmapRegenerated ? `De\u011Fi\u015Fiklik uyguland\u0131 ve yol haritas\u0131 yeni proje bilgilerine g\xF6re g\xFCncellendi: ${proposal.summary}` : `De\u011Fi\u015Fiklik uyguland\u0131: ${proposal.summary}`,
+          created_at: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        session.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+      }
+    }
+    saveStore(store);
+    const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
+    res.json({
+      ok: true,
+      undoId,
+      roadmapRegenerated,
+      ...buildTeamViews(viewMode, user)
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "De\u011Fi\u015Fiklik uygulanamad\u0131." });
+  }
+});
+app.post("/api/assistant/undo", requireStaffOrAdmin, (req, res) => {
   const undoId = String(req.body?.undoId || "").trim();
   const entry = undoEntries.get(undoId);
   if (!entry) {
@@ -4654,8 +5558,8 @@ app.use((err, _req, res, _next) => {
 });
 async function startServer() {
   getStore();
-  const distDir = path4.resolve(process.cwd(), "dist");
-  const serveStatic = isProduction || fs3.existsSync(path4.join(distDir, "index.html"));
+  const distDir = path5.resolve(process.cwd(), "dist");
+  const serveStatic = isProduction || fs4.existsSync(path5.join(distDir, "index.html"));
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -4669,7 +5573,7 @@ async function startServer() {
       if (req.path.startsWith("/api/")) {
         return res.status(404).json({ error: "API u\xE7 noktas\u0131 bulunamad\u0131." });
       }
-      res.sendFile(path4.join(distDir, "index.html"));
+      res.sendFile(path5.join(distDir, "index.html"));
     });
   }
   app.listen(PORT, "0.0.0.0", () => {

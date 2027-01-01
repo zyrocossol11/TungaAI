@@ -60,11 +60,11 @@ interface NavItemDef {
   adminOnly?: boolean;
 }
 
-// Client sees ONLY 3 core items; Admin sees 5.
+// Client sees 3 core items; Student sees scoped 3 items; Admin sees 5. Home screen = assistant.
 const NAV_ITEMS: NavItemDef[] = [
+  { id: 'assistant', label: 'AI Asistan', icon: MessageSquare },
   { id: 'teams', label: 'Takımlar', icon: Users },
   { id: 'approved', label: 'Onaylanan Takımlar', icon: CheckCircle2 },
-  { id: 'assistant', label: 'AI Asistan', icon: MessageSquare },
   { id: 'data', label: 'Veri & Kurallar', icon: FolderCog, adminOnly: true },
   { id: 'admin', label: 'Yönetim', icon: Shield, adminOnly: true },
 ];
@@ -74,7 +74,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<PublicStaffUser | null>(null);
   const [showIntro, setShowIntro] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('teams');
+  const [activeTab, setActiveTab] = useState<NavTab>('assistant');
   const [selectedApprovedTeamId, setSelectedApprovedTeamId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -82,9 +82,10 @@ export default function App() {
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('tunga_theme') === 'dark';
+      const saved = localStorage.getItem('tunga_theme');
+      return saved ? saved === 'dark' : true;
     } catch {
-      return false;
+      return true;
     }
   });
 
@@ -101,6 +102,7 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const isAdmin = currentUser?.role === 'admin';
+  const isStudent = currentUser?.role === 'student';
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -203,7 +205,7 @@ export default function App() {
 
   const handleAuthenticated = (user: PublicStaffUser) => {
     setCurrentUser(user);
-    setActiveTab('teams');
+    setActiveTab('assistant');
     const skipIntro =
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -222,9 +224,22 @@ export default function App() {
     setCurrentUser(null);
     setShowIntro(false);
     setSettings(null);
-    setActiveTab('teams');
+    setActiveTab('assistant');
     const status = await api.authStatus().catch(() => null);
     if (status) setAuthStatus(status);
+  };
+
+  const handleRestoredWorkspace = async () => {
+    const status = await api.authStatus().catch(() => null);
+    if (status) setAuthStatus(status);
+    else {
+      setAuthStatus({
+        needsSetup: false,
+        adminUsesEnv: false,
+        authenticated: false,
+        user: null,
+      });
+    }
   };
 
   const navigate = (tab: NavTab) => {
@@ -245,13 +260,18 @@ export default function App() {
     await refreshTeams(view);
   };
 
-  const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+  const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin).map((item) => {
+    if (!isStudent) return item;
+    if (item.id === 'teams') return { ...item, label: 'Takımlarım' };
+    if (item.id === 'approved') return { ...item, label: 'Onaylanan Takımlarım' };
+    return item;
+  });
   const approvedCount = teams.filter((t) => t.status === 'approved').length;
 
   // Initial auth loading state
   if (!authStatus) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-slate-950">
+      <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] dark:bg-[#0B0E14]">
         <div className="h-10 w-10 animate-spin rounded-full border-2 border-teal-500 border-t-transparent" />
       </div>
     );
@@ -265,6 +285,7 @@ export default function App() {
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onAuthenticated={handleAuthenticated}
+        onRestoredWorkspace={handleRestoredWorkspace}
       />
     );
   }
@@ -280,11 +301,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 tunga-ambient-bg">
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 dark:bg-[#0B0E14] dark:text-[#F8FAFC] tunga-ambient-bg">
       <div className="flex min-h-screen">
         {/* Desktop Collapsible Sidebar (Toggle by clicking logo; hover shows collapse icon) */}
         <aside
-          className={`hidden shrink-0 flex-col border-r border-slate-200/90 bg-white/95 backdrop-blur transition-[width] duration-200 ease-out lg:sticky lg:top-0 lg:flex lg:h-screen dark:border-slate-800/90 dark:bg-slate-900/95 ${
+          className={`hidden shrink-0 flex-col border-r border-slate-200/90 bg-white/95 backdrop-blur transition-[width] duration-200 ease-out lg:sticky lg:top-0 lg:flex lg:h-screen dark:border-[#1E293B] dark:bg-[#131B2E]/95 ${
             sidebarCollapsed ? 'w-[76px]' : 'w-60'
           }`}
         >
@@ -433,7 +454,7 @@ export default function App() {
 
         {/* Main Column */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/85 px-4 backdrop-blur sm:px-6 dark:border-slate-800/80 dark:bg-slate-900/85">
+          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/85 px-4 backdrop-blur sm:px-6 dark:border-[#1E293B] dark:bg-[#131B2E]/85">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
@@ -444,7 +465,15 @@ export default function App() {
                 <Menu className="h-5 w-5" />
               </button>
               <span className="truncate text-sm text-slate-600 dark:text-slate-300">
-                Merhaba, <strong className="font-semibold text-slate-900 dark:text-slate-100">{currentUser.display_name}</strong>
+                Merhaba,{' '}
+                <strong className="font-semibold text-slate-900 dark:text-slate-100">
+                  {currentUser.display_name}
+                </strong>
+                {isStudent && (
+                  <span className="ml-2 text-xs text-amber-700 dark:text-[#D4AF37]">
+                    · Öğrenci Hesabı
+                  </span>
+                )}
               </span>
             </div>
 
@@ -452,7 +481,7 @@ export default function App() {
               type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label={darkMode ? 'Açık temaya geç' : 'Koyu temaya geç'}
-              className="rounded-xl border border-slate-200 bg-white p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 shrink-0"
+              className="rounded-xl border border-slate-200 bg-white p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#1E293B] dark:bg-[#0B0E14] dark:text-slate-200 dark:hover:bg-slate-800 shrink-0"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -470,13 +499,24 @@ export default function App() {
                 {[1, 2].map((n) => (
                   <div
                     key={n}
-                    className="h-48 animate-pulse rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+                    className="h-48 animate-pulse rounded-2xl border border-slate-200 bg-white dark:border-[#1E293B] dark:bg-[#131B2E]"
                   />
                 ))}
               </div>
+            ) : activeTab === 'assistant' ? (
+              <AssistantView
+                userName={currentUser.display_name}
+                userRole={currentUser.role}
+                privacyView={privacyView}
+                teamCount={teams.length}
+                studentCount={students.length}
+                onTeamsUpdated={() => refreshTeams(privacyView)}
+              />
             ) : activeTab === 'teams' ? (
               <TeamsView
                 isAdmin={isAdmin}
+                userRole={currentUser.role}
+                students={students}
                 studentCount={students.length}
                 privacyView={privacyView}
                 onChangePrivacyView={handleChangePrivacyView}
@@ -488,20 +528,13 @@ export default function App() {
               />
             ) : activeTab === 'approved' ? (
               <ApprovedTeamsView
+                userRole={currentUser.role}
                 teams={teams}
                 privacyView={privacyView}
                 selectedTeamId={selectedApprovedTeamId}
                 onSelectTeamId={setSelectedApprovedTeamId}
                 onRefresh={(v) => refreshTeams(v)}
                 onGoToTeams={() => navigate('teams')}
-              />
-            ) : activeTab === 'assistant' ? (
-              <AssistantView
-                userName={currentUser.display_name}
-                privacyView={privacyView}
-                teamCount={teams.length}
-                studentCount={students.length}
-                onTeamsUpdated={() => refreshTeams(privacyView)}
               />
             ) : activeTab === 'data' && isAdmin ? (
               <DataRulesView
@@ -516,6 +549,7 @@ export default function App() {
               <AdminPanelView
                 settings={settings}
                 onOpenSettings={() => setSettingsOpen(true)}
+                onWorkspaceRestored={refreshAll}
               />
             ) : null}
           </main>

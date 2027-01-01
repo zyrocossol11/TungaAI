@@ -20,7 +20,7 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-50 px-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100 tunga-ambient-bg"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#F8FAFC] px-6 text-slate-900 dark:bg-[#0B0E14] dark:text-[#F8FAFC] tunga-ambient-bg"
       role="status"
       aria-live="polite"
       onClick={onFinish}
@@ -32,22 +32,22 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
           aria-hidden="true"
         />
         <div
-          className="animate-tunga-halo pointer-events-none absolute h-40 w-40 rounded-full bg-indigo-500/20 blur-2xl dark:bg-indigo-400/25"
+          className="animate-tunga-halo pointer-events-none absolute h-40 w-40 rounded-full bg-[#D4AF37]/20 blur-2xl dark:bg-[#D4AF37]/22"
           aria-hidden="true"
         />
 
         {/* Animated SVG outline drawing of Tunga emblem */}
         <svg
           viewBox="0 0 180 180"
-          className="relative h-40 w-40 drop-shadow-[0_0_14px_rgba(45,212,191,0.5)]"
+          className="relative h-40 w-40 drop-shadow-[0_0_16px_rgba(45,212,191,0.5)]"
           fill="none"
           aria-hidden="true"
         >
           <defs>
             <linearGradient id="tungaNeonGrad" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stopColor="#2dd4bf" />
-              <stop offset="52%" stopColor="#38bdf8" />
-              <stop offset="100%" stopColor="#6366f1" />
+              <stop offset="55%" stopColor="#0d9488" />
+              <stop offset="100%" stopColor="#D4AF37" />
             </linearGradient>
           </defs>
 
@@ -79,7 +79,7 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
           {/* Circuit accent arcs left & right */}
           <path
             d="M22 90 H44 M136 90 H158"
-            stroke="#2dd4bf"
+            stroke="#D4AF37"
             strokeWidth="1.8"
             strokeLinecap="round"
             style={{ ['--stroke-len' as string]: '60' }}
@@ -101,7 +101,7 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
           {/* Inner stylized "A / wave" mark mirroring Tunga emblem */}
           <path
             d="M66 96 C75 86, 84 86, 90 94 C96 102, 105 102, 114 92"
-            stroke="#38bdf8"
+            stroke="#2dd4bf"
             strokeWidth="2.4"
             strokeLinecap="round"
             style={{ ['--stroke-len' as string]: '90' }}
@@ -109,7 +109,7 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
           />
           <path
             d="M74 88 L90 62 L106 88"
-            stroke="#2dd4bf"
+            stroke="#D4AF37"
             strokeWidth="2.6"
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -120,7 +120,7 @@ export function TungaLogoIntro({ displayName, onFinish }: TungaLogoIntroProps) {
       </div>
 
       <div className="animate-tunga-fade-up mt-6 text-center" style={{ animationDelay: '0.28s' }}>
-        <p className="text-xs font-medium tracking-[0.22em] text-teal-700 dark:text-teal-300 uppercase">
+        <p className="text-xs font-medium tracking-[0.22em] text-teal-700 dark:text-[#D4AF37] uppercase">
           Tunga AI
         </p>
         <h1 className="mt-2 text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">

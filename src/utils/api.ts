@@ -1,6 +1,8 @@
 import type {
   AuthStatusResponse,
+  ChatSession,
   EditProposal,
+  GeneratedDocumentRef,
   HardFilterRules,
   HealthResponse,
   ImportedFileRecord,
@@ -9,6 +11,7 @@ import type {
   PublicSettingsResponse,
   PublicStaffUser,
   RegulationDoc,
+  StaffRole,
   StudentRecord,
   TeamRoadmap,
   TeamViewRecord,
@@ -50,6 +53,14 @@ export interface DatasetOption {
   label: string;
   count: number;
   imported_at?: string;
+}
+
+export interface StudentSummaryOption {
+  id: string;
+  real_name: string;
+  anon_id: string;
+  grade_band: 'Ortaokul' | 'Lise';
+  track: string;
 }
 
 export interface UpdateStatusResponse {
@@ -136,11 +147,17 @@ export const api = {
 
   // Admin Staff & Permissions
   adminGetStaff: () =>
-    apiFetch<{ staff: PublicStaffUser[]; datasets: DatasetOption[] }>('/api/admin/staff'),
+    apiFetch<{
+      staff: PublicStaffUser[];
+      datasets: DatasetOption[];
+      students: StudentSummaryOption[];
+    }>('/api/admin/staff'),
   adminCreateStaff: (payload: {
     username: string;
     display_name: string;
     password: string;
+    role?: StaffRole;
+    linked_student_id?: string;
     allowed_file_ids: string[];
     allow_all_files: boolean;
   }) =>
@@ -154,6 +171,8 @@ export const api = {
     payload: {
       display_name?: string;
       password?: string;
+      role?: StaffRole;
+      linked_student_id?: string;
       allowed_file_ids?: string[];
       allow_all_files?: boolean;
     },
@@ -173,6 +192,18 @@ export const api = {
       method: 'DELETE',
     }),
   adminGetBackupPayload: () => apiFetch<AnonymizedBackupPayload>('/api/admin/backup-payload'),
+  exportEncryptedVault: () =>
+    apiFetch<{ vaultPayload: unknown; summaryHint: string }>('/api/sync/export-vault'),
+  restoreEncryptedVault: (vaultPayload: unknown) =>
+    apiFetch<{
+      ok: boolean;
+      restoredAdminUsername: string;
+      counts: { students: number; teams: number; staff: number };
+    }>('/api/sync/restore-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vaultPayload }),
+    }),
 
   // Core Workspace
   health: () => apiFetch<HealthResponse>('/api/health'),
@@ -318,6 +349,29 @@ export const api = {
       teams: TeamViewRecord[];
       unmatched: UnmatchedStudentView[];
     }>(`/api/teams?view=${view}`),
+  createManualTeam: (payload: {
+    team_name?: string;
+    member_ids?: string[];
+    roles?: Record<string, string>;
+    project_title?: string;
+    project_purpose?: string;
+    project_topic?: string;
+    track?: string;
+    grade_band?: string;
+    auto_approve?: boolean;
+    view?: PrivacyViewMode;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      createdTeamId: string;
+      autoPickedCount: number;
+      teams: TeamViewRecord[];
+      unmatched: UnmatchedStudentView[];
+    }>('/api/teams/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   patchTeam: (teamId: string, body: Record<string, unknown>) =>
     apiFetch<{
       ok: boolean;
@@ -347,6 +401,25 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+  downloadRoadmapPdf: async (teamId: string, view: PrivacyViewMode, teamName?: string) => {
+    const res = await fetch(
+      `/api/teams/${encodeURIComponent(teamId)}/roadmap/pdf?view=${view}`,
+      { headers: authHeaders() },
+    );
+    if (!res.ok) {
+      throw new Error('Yol haritası PDF indirilemedi.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (teamName || 'yol-haritasi').replace(/[^\w\u00C0-\u024F-]+/g, '-').toLowerCase();
+    a.download = `${safeName}-yol-haritasi.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
   downloadTeamsCsv: async (mode: PrivacyViewMode) => {
     const res = await fetch(`/api/teams/export?mode=${mode}`, {
       headers: authHeaders(),
@@ -366,30 +439,65 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  // AI Assistant
+  // AI Assistant & Per-Account Chat History + 1-Click PDF
+  assistantGetSessions: () =>
+    apiFetch<{ sessions: ChatSession[] }>('/api/assistant/sessions'),
+  assistantCreateSession: (title?: string) =>
+    apiFetch<{ session: ChatSession }>('/api/assistant/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    }),
+  assistantDeleteSession: (sessionId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/assistant/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+  assistantUpdateProposalStatus: (payload: {
+    session_id: string;
+    message_id: string;
+    status: 'pending' | 'accepted' | 'rejected' | 'revised';
+    system_note?: string;
+  }) =>
+    apiFetch<{ ok: boolean; session: ChatSession | null }>('/api/assistant/proposal-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   assistantChat: (payload: {
+    session_id?: string;
     message: string;
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
     revise_context?: EditProposal | null;
   }) =>
-    apiFetch<{ reply: string; proposal: EditProposal | null; provider: string }>(
-      '/api/assistant/chat',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
-    ),
-  assistantApply: (proposal: EditProposal, view: PrivacyViewMode) =>
+    apiFetch<{
+      reply: string;
+      proposal: EditProposal | null;
+      document_ref: GeneratedDocumentRef | null;
+      provider: string;
+      session: ChatSession;
+      userMessageId: string;
+      assistantMessageId: string;
+    }>('/api/assistant/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  assistantApply: (
+    proposal: EditProposal,
+    view: PrivacyViewMode,
+    sessionId?: string,
+    messageId?: string,
+  ) =>
     apiFetch<{
       ok: boolean;
       undoId: string;
+      roadmapRegenerated?: boolean;
       teams: TeamViewRecord[];
       unmatched: UnmatchedStudentView[];
     }>('/api/assistant/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ proposal, view }),
+      body: JSON.stringify({ proposal, view, session_id: sessionId, message_id: messageId }),
     }),
   assistantUndo: (undoId: string, view: PrivacyViewMode) =>
     apiFetch<{
@@ -401,6 +509,23 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ undoId, view }),
     }),
+  downloadGeneratedDocPdf: async (docId: string, fileName?: string) => {
+    const res = await fetch(`/api/documents/${encodeURIComponent(docId)}/pdf`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      throw new Error('PDF belgesi indirilemedi.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName?.endsWith('.pdf') ? fileName : `${fileName || 'tunga-belge'}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 
   clearStudents: (onlyDemo: boolean) =>
     apiFetch<{ ok: boolean; remainingStudents: number }>('/api/data/clear-students', {
