@@ -7,7 +7,6 @@ import {
   Menu,
   Moon,
   Settings,
-  ShieldCheck,
   Sun,
   UserPlus,
   Users,
@@ -150,7 +149,11 @@ export default function App() {
         {/* Desktop Sidebar */}
         <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen dark:border-slate-800 dark:bg-slate-900">
           <div className="flex h-16 items-center gap-2.5 border-b border-slate-200 px-5 dark:border-slate-800">
-            <ShieldCheck className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+            <img
+              src="/src/assets/images/tunga_logo_clean_1798802149452.jpg"
+              alt="Tunga AI logosu"
+              className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+            />
             <span className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
               Tunga AI
             </span>
@@ -199,8 +202,12 @@ export default function App() {
             />
             <aside className="relative z-50 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl dark:bg-slate-900">
               <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src="/src/assets/images/tunga_logo_clean_1798802149452.jpg"
+                    alt="Tunga AI logosu"
+                    className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+                  />
                   <span className="text-base font-semibold">Tunga AI</span>
                 </div>
                 <button

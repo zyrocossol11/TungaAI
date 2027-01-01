@@ -53,7 +53,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => apiFetch<HealthResponse>('/api/health'),
   getSettings: () => apiFetch<PublicSettingsResponse>('/api/settings'),
-  testStrata: (baseUrl: string, apiKey: string) =>
+  testStrata: (baseUrl: string, apiKey: string, sendUnmasked?: boolean) =>
     apiFetch<{
       ok: boolean;
       baseUrl: string;
@@ -65,13 +65,13 @@ export const api = {
     }>('/api/settings/test-strata', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ baseUrl, apiKey }),
+      body: JSON.stringify({ baseUrl, apiKey, sendUnmasked }),
     }),
-  saveStrata: (baseUrl: string, model: string, apiKey: string) =>
+  saveStrata: (baseUrl: string, model: string, apiKey: string, sendUnmasked?: boolean) =>
     apiFetch<{ ok: boolean }>('/api/settings/strata', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ baseUrl, model, apiKey }),
+      body: JSON.stringify({ baseUrl, model, apiKey, sendUnmasked }),
     }),
   clearStrata: () =>
     apiFetch<{ ok: boolean; mode: string; providerLabel: string }>(
@@ -170,7 +170,12 @@ export const api = {
   getMatchingPreview: () =>
     apiFetch<{
       batches: BatchPreviewItem[];
-      provider: { mode: string; providerLabel: string; model: string | null };
+      provider: {
+        mode: string;
+        providerLabel: string;
+        model: string | null;
+        sendUnmasked?: boolean;
+      };
       queue: { activeJobId: string | null; queuedCount: number; concurrency: 1 };
     }>('/api/matching/preview'),
   runMatching: () =>

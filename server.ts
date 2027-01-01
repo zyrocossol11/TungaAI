@@ -277,6 +277,7 @@ app.get('/api/settings', (req, res) => {
       model: local?.model || '',
       hasApiKey: Boolean(local?.apiKey),
       maskedApiKey: local?.apiKey ? maskApiKey(local.apiKey) : '',
+      sendUnmasked: Boolean(local?.sendUnmasked),
       updatedAt: local?.updatedAt || null,
     },
     geminiAvailable: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -295,11 +296,17 @@ app.post('/api/settings/test-strata', requireLoopback, async (req, res) => {
 
     const result = await testStrataConnection(rawBaseUrl, apiKey);
 
+    const sendUnmasked =
+      req.body?.sendUnmasked !== undefined
+        ? Boolean(req.body.sendUnmasked)
+        : Boolean(existing?.sendUnmasked);
+
     writeLocalStrataConfig({
       enabled: true,
       baseUrl: result.baseUrl,
       model: result.detectedModel,
       apiKey,
+      sendUnmasked,
       updatedAt: new Date().toISOString(),
     });
 
@@ -335,11 +342,17 @@ app.put('/api/settings/strata', requireLoopback, (req, res) => {
       });
     }
 
+    const sendUnmasked =
+      req.body?.sendUnmasked !== undefined
+        ? Boolean(req.body.sendUnmasked)
+        : Boolean(existing?.sendUnmasked);
+
     writeLocalStrataConfig({
       enabled: true,
       baseUrl,
       model,
       apiKey,
+      sendUnmasked,
       updatedAt: new Date().toISOString(),
     });
 
@@ -351,6 +364,7 @@ app.put('/api/settings/strata', requireLoopback, (req, res) => {
         model,
         hasApiKey: true,
         maskedApiKey: maskApiKey(apiKey),
+        sendUnmasked,
         updatedAt: new Date().toISOString(),
       },
     });

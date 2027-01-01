@@ -175,6 +175,7 @@ export interface LocalStrataConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
+  sendUnmasked?: boolean;
   updatedAt: string;
 }
 
@@ -186,6 +187,7 @@ export interface PublicSettingsResponse {
     model: string;
     hasApiKey: boolean;
     maskedApiKey: string;
+    sendUnmasked: boolean;
     updatedAt: string | null;
   };
   geminiAvailable: boolean;

@@ -20,7 +20,8 @@ import {
   stripMarkdownJsonFences,
   validateMatchingOutput,
 } from './matchingLogic';
-import { maskUrl, validateStrataBaseUrl } from './llmAdapter';
+import { formatStrataFetchError, maskUrl, validateStrataBaseUrl } from './llmAdapter';
+import { buildBatchCandidatePayload } from './matchingQueue';
 import { didDependenciesChange, validateGitRemoteUrl } from './updater';
 import { buildSeedStore, DEFAULT_RULES } from './seedData';
 
@@ -224,4 +225,37 @@ test('didDependenciesChange skips npm install when only app code changes', () =>
   assert.equal(didDependenciesChange(['src/App.tsx', 'server/llmAdapter.ts']), false);
   assert.equal(didDependenciesChange(['src/App.tsx', 'package.json']), true);
   assert.equal(didDependenciesChange(['package-lock.json']), true);
+});
+
+test('formatStrataFetchError surfaces underlying cause codes and protocol/DNS hints', () => {
+  const errNotFound = new Error('fetch failed', { cause: { code: 'ENOTFOUND' } });
+  const msgDns = formatStrataFetchError(errNotFound, 'https://srv.tail123.ts.net/v1', 300);
+  assert.ok(msgDns.includes('ENOTFOUND'));
+  assert.ok(msgDns.includes('MagicDNS'));
+
+  const errSsl = new Error('fetch failed', { cause: { code: 'ERR_SSL_WRONG_VERSION_NUMBER' } });
+  const msgSsl = formatStrataFetchError(errSsl, 'https://srv.tail123.ts.net:8080/v1', 300);
+  assert.ok(msgSsl.includes('ERR_SSL_WRONG_VERSION_NUMBER'));
+  assert.ok(msgSsl.includes('http://'));
+
+  const errAbort = new Error('aborted');
+  errAbort.name = 'AbortError';
+  assert.ok(formatStrataFetchError(errAbort, 'http://srv.tail123.ts.net:8080/v1', 300).includes('300 sn'));
+});
+
+test('buildBatchCandidatePayload hides PII when masked and includes raw fields when unmasked', () => {
+  const store = buildSeedStore();
+  const s = store.students[0];
+  const anonMap = new Map([[s.id, 'CAND_TEST']]);
+
+  const masked = buildBatchCandidatePayload([s], anonMap, false)[0] as Record<string, unknown>;
+  assert.equal(masked.anon_id, 'CAND_TEST');
+  assert.equal('real_name' in masked, false);
+  assert.equal('institution_name' in masked, false);
+
+  const unmasked = buildBatchCandidatePayload([s], anonMap, true)[0] as Record<string, unknown>;
+  assert.equal(unmasked.anon_id, 'CAND_TEST');
+  assert.equal(unmasked.real_name, s.private_vault.real_name);
+  assert.equal(unmasked.institution_name, s.private_vault.institution_name);
+  assert.equal(unmasked.project_idea, s.raw_vector_text_fields?.project_idea);
 });

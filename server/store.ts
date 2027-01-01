@@ -100,6 +100,7 @@ export function readLocalStrataConfig(): LocalStrataConfig | null {
       baseUrl: String(parsed.baseUrl).trim(),
       model: String(parsed.model || '').trim(),
       apiKey: String(parsed.apiKey || '').trim(),
+      sendUnmasked: Boolean(parsed.sendUnmasked),
       updatedAt: parsed.updatedAt || new Date().toISOString(),
     };
   } catch {

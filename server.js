@@ -1105,6 +1105,7 @@ function readLocalStrataConfig() {
       baseUrl: String(parsed.baseUrl).trim(),
       model: String(parsed.model || "").trim(),
       apiKey: String(parsed.apiKey || "").trim(),
+      sendUnmasked: Boolean(parsed.sendUnmasked),
       updatedAt: parsed.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
     };
   } catch {
@@ -1122,6 +1123,33 @@ function clearLocalStrataConfig() {
 }
 
 // server/llmAdapter.ts
+function formatStrataFetchError(err, baseUrl, timeoutSeconds) {
+  if (err instanceof Error && err.name === "AbortError") {
+    return `Strata yan\u0131t\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (${timeoutSeconds} sn). Tek thread \xE7al\u0131\u015Fan b\xFCy\xFCk modellerde yan\u0131t uzun s\xFCrebilir; parti boyutunu k\xFC\xE7\xFClt\xFCp (\xF6r. 6\u201310) tekrar deneyin.`;
+  }
+  const message = err instanceof Error ? err.message : "A\u011F hatas\u0131";
+  const cause = err?.cause;
+  const code = cause?.code || "";
+  const causeMsg = cause?.message && cause.message !== message ? ` \u2014 ${cause.message}` : "";
+  const detail = code ? `${message} [${code}${causeMsg}]` : `${message}${causeMsg}`;
+  let hint = "Tailscale ba\u011Flant\u0131s\u0131n\u0131n ve protokol\xFCn (http:// veya https://) do\u011Fru oldu\u011Fundan emin olun.";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || detail.includes("ENOTFOUND")) {
+    hint = "MagicDNS ad\u0131 \xE7\xF6z\xFCmlenemedi; Tailscale istemcisinin a\xE7\u0131k ve MagicDNS\u2019in etkin oldu\u011Fundan emin olun.";
+  } else if (code === "ECONNREFUSED") {
+    hint = "Ba\u011Flant\u0131 reddedildi; Strata sunucusunun \xE7al\u0131\u015Ft\u0131\u011F\u0131n\u0131 ve port numaras\u0131n\u0131n a\xE7\u0131k oldu\u011Funu kontrol edin.";
+  } else if (code === "ERR_SSL_WRONG_VERSION_NUMBER" || code === "ERR_SSL_PACKET_LENGTH_TOO_LONG" || code === "EPROTO") {
+    hint = "Protokol uyu\u015Fmazl\u0131\u011F\u0131 tespit edildi; adresi http:// yerine https:// veya https:// yerine http:// olarak deneyin.";
+  } else if (code === "DEPTH_ZERO_SELF_SIGNED_CERT" || code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" || code === "CERT_HAS_EXPIRED") {
+    hint = "TLS sertifikas\u0131 do\u011Frulanamad\u0131; ge\xE7erli bir Tailscale HTTPS sertifikas\u0131 veya http:// kullan\u0131n.";
+  } else if (code === "UND_ERR_HEADERS_TIMEOUT" || code === "UND_ERR_BODY_TIMEOUT") {
+    hint = "Sunucu yan\u0131t ba\u015Fl\u0131\u011F\u0131n\u0131 zaman\u0131nda g\xF6ndermedi (uzun \xFCretim); parti boyutunu k\xFC\xE7\xFCltmeyi deneyin.";
+  } else if (code === "UND_ERR_CONNECT_TIMEOUT" || code === "ETIMEDOUT") {
+    hint = "Sunucuya eri\u015Fim zaman a\u015F\u0131m\u0131na u\u011Frad\u0131; Tailscale ba\u011Flant\u0131s\u0131n\u0131 ve g\xFCvenlik duvar\u0131n\u0131 kontrol edin.";
+  } else if (code === "ECONNRESET" || code === "UND_ERR_SOCKET") {
+    hint = "Ba\u011Flant\u0131 yan\u0131t beklenirken kapand\u0131; sunucu g\xFCnl\xFCklerini kontrol edin veya parti boyutunu k\xFC\xE7\xFClt\xFCn.";
+  }
+  return `Strata sunucusuna ula\u015F\u0131lamad\u0131 (${baseUrl}): ${detail}. ${hint}`;
+}
 function maskUrl(urlStr) {
   try {
     const u = new URL(urlStr);
@@ -1179,7 +1207,8 @@ function getActiveProvider() {
       providerLabel: "Strata Ba\u011Fl\u0131 (Yerel)",
       model: local.model || "Otomatik Model",
       maskedStrataUrl: maskUrl(local.baseUrl),
-      strataEnabled: true
+      strataEnabled: true,
+      sendUnmasked: Boolean(local.sendUnmasked)
     };
   }
   if (local && local.enabled && (!local.baseUrl || !local.apiKey)) {
@@ -1188,7 +1217,8 @@ function getActiveProvider() {
       providerLabel: "Strata Bekleniyor",
       model: null,
       maskedStrataUrl: local.baseUrl ? maskUrl(local.baseUrl) : null,
-      strataEnabled: true
+      strataEnabled: true,
+      sendUnmasked: false
     };
   }
   if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5) {
@@ -1197,7 +1227,8 @@ function getActiveProvider() {
       providerLabel: "AI Studio \xD6nizleme (Gemini)",
       model: "gemini-helium",
       maskedStrataUrl: null,
-      strataEnabled: false
+      strataEnabled: false,
+      sendUnmasked: false
     };
   }
   return {
@@ -1205,7 +1236,8 @@ function getActiveProvider() {
     providerLabel: "Strata Bekleniyor",
     model: null,
     maskedStrataUrl: null,
-    strataEnabled: false
+    strataEnabled: false,
+    sendUnmasked: false
   };
 }
 async function testStrataConnection(baseUrlInput, apiKeyInput) {
@@ -1249,20 +1281,10 @@ async function testStrataConnection(baseUrlInput, apiKeyInput) {
       maskedKey: maskApiKey(apiKey)
     };
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error(
-        "Strata sunucusuna ba\u011Flant\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (12 sn). Tailscale MagicDNS ba\u011Flant\u0131s\u0131n\u0131 ve port bilgisini kontrol edin."
-      );
-    }
     if (err instanceof Error && err.message.startsWith("Strata")) {
       throw err;
     }
-    const detail = err instanceof Error ? err.message : "A\u011F hatas\u0131";
-    const causeCode = err?.cause?.code;
-    const dnsHint = causeCode === "ENOTFOUND" || detail.includes("ENOTFOUND") ? " MagicDNS ad\u0131 \xE7\xF6z\xFCmlenemedi; Tailscale istemcisinin a\xE7\u0131k ve MagicDNS\u2019in etkin oldu\u011Fundan emin olun." : " Tailscale ba\u011Flant\u0131s\u0131n\u0131n ve protokol\xFCn (http:// veya https://) do\u011Fru oldu\u011Fundan emin olun.";
-    throw new Error(
-      `Strata sunucusuna ula\u015F\u0131lamad\u0131 (${baseUrl}): ${detail}.${dnsHint}`
-    );
+    throw new Error(formatStrataFetchError(err, baseUrl, 12));
   } finally {
     clearTimeout(timeout);
   }
@@ -1277,8 +1299,9 @@ async function callLLMForMatching(params) {
     }
     const baseUrl = validateStrataBaseUrl(local.baseUrl);
     const model = local.model || "default";
+    const timeoutMs = 3e5;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12e4);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
@@ -1312,11 +1335,11 @@ async function callLLMForMatching(params) {
       }
       return { rawText: rawText2, provider: "strata", model };
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw new Error("Strata yan\u0131t\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (120 sn).");
+      if (err instanceof Error && err.message.startsWith("Strata")) {
+        throw new Error(`${err.message} (Bulut yede\u011Fine ge\xE7ilmedi.)`);
       }
       throw new Error(
-        err instanceof Error ? `${err.message} (KVKK g\xFCvenli\u011Fi gere\u011Fi bulut yede\u011Fine ge\xE7ilmedi.)` : "Strata ba\u011Flant\u0131 hatas\u0131."
+        `${formatStrataFetchError(err, baseUrl, Math.round(timeoutMs / 1e3))} (Bulut yede\u011Fine ge\xE7ilmedi.)`
       );
     } finally {
       clearTimeout(timeout);
@@ -1557,9 +1580,29 @@ function getQueueStatus() {
     concurrency: 1
   };
 }
-function buildSanitizedBatchPayload(students, batchAnonMap) {
+function buildBatchCandidatePayload(students, batchAnonMap, sendUnmasked) {
   return students.map((s) => {
     const anonId = batchAnonMap.get(s.id) || s.filter_payload.anon_id;
+    if (sendUnmasked) {
+      const raw = s.raw_vector_text_fields || s.vector_text_fields;
+      return {
+        anon_id: anonId,
+        real_name: s.private_vault.real_name,
+        institution_name: s.private_vault.institution_name,
+        ...s.private_vault.email ? { email: s.private_vault.email } : {},
+        ...s.private_vault.phone ? { phone: s.private_vault.phone } : {},
+        role_preferences: s.filter_payload.role_preferences,
+        skills: s.filter_payload.skills,
+        grade_band: s.filter_payload.grade_band,
+        track: s.filter_payload.track,
+        institution_code: s.filter_payload.institution_code,
+        weekly_hours: s.filter_payload.weekly_hours,
+        project_idea: raw.project_idea,
+        problem_interest: raw.problem_interest,
+        team_expectation: raw.team_expectation,
+        portfolio_summary: raw.portfolio_summary
+      };
+    }
     const { scrubbed } = scrubVectorFields(s.vector_text_fields, {
       realName: s.private_vault.real_name,
       institutionName: s.private_vault.institution_name
@@ -1580,9 +1623,10 @@ function buildSanitizedBatchPayload(students, batchAnonMap) {
   });
 }
 function buildPrompts(params) {
+  const privacyLine = params.unmasked ? "Yerel sunucu modundas\u0131n; \xF6\u011Frenci ad soyad ve kurum bilgileri a\xE7\u0131k verilmi\u015Ftir. Ancak JSON i\xE7indeki member_ids ve roles anahtarlar\u0131nda her \xF6\u011Frencinin benzersiz CAND_xxxx anon_id kodunu kullan." : "Sana yaln\u0131zca anonim CAND_xxxx aday kodlar\u0131 verilir. Ger\xE7ek isim isteme veya uydurma.";
   const systemPrompt = `Sen bir B\u0130LSEM, Teknofest ve T\xDCB\u0130TAK \xF6\u011Frenci proje tak\u0131m\u0131 e\u015Fle\u015Ftirme uzman\u0131s\u0131n.
 Yaln\u0131zca ge\xE7erli tek bir JSON nesnesi d\xF6nd\xFCr; a\xE7\u0131klama veya markdown metni ekleme.
-Sana yaln\u0131zca anonim CAND_xxxx aday kodlar\u0131 verilir. Ger\xE7ek isim isteme veya uydurma.
+${privacyLine}
 Her aday en fazla B\u0130R tak\u0131ma atanabilir. Tak\u0131m \xFCye say\u0131lar\u0131 [${params.rules.min_team_size}, ${params.rules.max_team_size}] aral\u0131\u011F\u0131nda olmal\u0131d\u0131r.
 D\xF6nd\xFCr\xFClecek JSON \u015Femas\u0131:
 {
@@ -1625,6 +1669,8 @@ D\xF6nd\xFCr\xFClecek JSON \u015Femas\u0131:
 }
 function previewMatchingBatches() {
   const store = getStore();
+  const provider = getActiveProvider();
+  const sendUnmasked = provider.mode === "strata" && Boolean(provider.sendUnmasked);
   const batches = buildMatchingBatches(store.students, store.rules);
   const usedAnon = /* @__PURE__ */ new Set();
   return batches.map((b, idx) => {
@@ -1632,7 +1678,7 @@ function previewMatchingBatches() {
     for (const s of b.students) {
       anonMap.set(s.id, generateAnonId(usedAnon));
     }
-    const candidates = buildSanitizedBatchPayload(b.students, anonMap);
+    const candidates = buildBatchCandidatePayload(b.students, anonMap, sendUnmasked);
     const queryText = b.students.map((s) => buildStudentVectorText(s)).join(" ");
     const rag = retrieveRelevantChunks(queryText, store.regulations, b.track, 4);
     const hints = computeBatchSimilaritySummary(b.students, anonMap);
@@ -1641,7 +1687,8 @@ function previewMatchingBatches() {
       candidates,
       similarityHints: hints,
       ragChunks: rag,
-      rules: store.rules
+      rules: store.rules,
+      unmasked: sendUnmasked
     });
     return {
       batch_index: idx + 1,
@@ -1732,8 +1779,10 @@ async function runSingleJob(jobId) {
         anonToId.set(anon, s.id);
       }
       totalEphemeral += idToAnon.size;
+      const providerNow = getActiveProvider();
+      const sendUnmasked = job.provider === "strata" && providerNow.mode === "strata" && Boolean(providerNow.sendUnmasked);
       const allowedAnonIds = Array.from(anonToId.keys());
-      const candidates = buildSanitizedBatchPayload(batch.students, idToAnon);
+      const candidates = buildBatchCandidatePayload(batch.students, idToAnon, sendUnmasked);
       const queryText = batch.students.map((s) => buildStudentVectorText(s)).join(" ");
       const ragChunks = retrieveRelevantChunks(queryText, store.regulations, batch.track, 4);
       const simHints = computeBatchSimilaritySummary(batch.students, idToAnon);
@@ -1756,6 +1805,7 @@ async function runSingleJob(jobId) {
           similarityHints: simHints,
           ragChunks,
           rules: store.rules,
+          unmasked: sendUnmasked,
           retryErrors: attempt === 2 ? lastErrors : void 0
         });
         lastSanitizedReq = sanitizedRequestJson;
@@ -2350,6 +2400,7 @@ app.get("/api/settings", (req, res) => {
       model: local?.model || "",
       hasApiKey: Boolean(local?.apiKey),
       maskedApiKey: local?.apiKey ? maskApiKey(local.apiKey) : "",
+      sendUnmasked: Boolean(local?.sendUnmasked),
       updatedAt: local?.updatedAt || null
     },
     geminiAvailable: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -2364,11 +2415,13 @@ app.post("/api/settings/test-strata", requireLoopback, async (req, res) => {
     const inputKey = String(req.body?.apiKey || "").trim();
     const apiKey = inputKey && !inputKey.includes("\u2022\u2022\u2022\u2022") ? inputKey : existing?.apiKey || "";
     const result = await testStrataConnection(rawBaseUrl, apiKey);
+    const sendUnmasked = req.body?.sendUnmasked !== void 0 ? Boolean(req.body.sendUnmasked) : Boolean(existing?.sendUnmasked);
     writeLocalStrataConfig({
       enabled: true,
       baseUrl: result.baseUrl,
       model: result.detectedModel,
       apiKey,
+      sendUnmasked,
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
     });
     res.json({
@@ -2399,11 +2452,13 @@ app.put("/api/settings/strata", requireLoopback, (req, res) => {
         error: "L\xFCtfen ge\xE7erli bir Strata API anahtar\u0131 (sk-strata-...) girin."
       });
     }
+    const sendUnmasked = req.body?.sendUnmasked !== void 0 ? Boolean(req.body.sendUnmasked) : Boolean(existing?.sendUnmasked);
     writeLocalStrataConfig({
       enabled: true,
       baseUrl,
       model,
       apiKey,
+      sendUnmasked,
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
     });
     res.json({
@@ -2414,6 +2469,7 @@ app.put("/api/settings/strata", requireLoopback, (req, res) => {
         model,
         hasApiKey: true,
         maskedApiKey: maskApiKey(apiKey),
+        sendUnmasked,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       }
     });

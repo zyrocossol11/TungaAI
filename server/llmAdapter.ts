@@ -9,6 +9,50 @@ export interface ActiveProviderInfo {
   model: string | null;
   maskedStrataUrl: string | null;
   strataEnabled: boolean;
+  sendUnmasked: boolean;
+}
+
+export function formatStrataFetchError(
+  err: unknown,
+  baseUrl: string,
+  timeoutSeconds: number,
+): string {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return `Strata yanıtı zaman aşımına uğradı (${timeoutSeconds} sn). Tek thread çalışan büyük modellerde yanıt uzun sürebilir; parti boyutunu küçültüp (ör. 6–10) tekrar deneyin.`;
+  }
+
+  const message = err instanceof Error ? err.message : 'Ağ hatası';
+  const cause = (err as { cause?: { code?: string; message?: string } })?.cause;
+  const code = cause?.code || '';
+  const causeMsg = cause?.message && cause.message !== message ? ` — ${cause.message}` : '';
+  const detail = code ? `${message} [${code}${causeMsg}]` : `${message}${causeMsg}`;
+
+  let hint = 'Tailscale bağlantısının ve protokolün (http:// veya https://) doğru olduğundan emin olun.';
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || detail.includes('ENOTFOUND')) {
+    hint = 'MagicDNS adı çözümlenemedi; Tailscale istemcisinin açık ve MagicDNS’in etkin olduğundan emin olun.';
+  } else if (code === 'ECONNREFUSED') {
+    hint = 'Bağlantı reddedildi; Strata sunucusunun çalıştığını ve port numarasının açık olduğunu kontrol edin.';
+  } else if (
+    code === 'ERR_SSL_WRONG_VERSION_NUMBER' ||
+    code === 'ERR_SSL_PACKET_LENGTH_TOO_LONG' ||
+    code === 'EPROTO'
+  ) {
+    hint = 'Protokol uyuşmazlığı tespit edildi; adresi http:// yerine https:// veya https:// yerine http:// olarak deneyin.';
+  } else if (
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'CERT_HAS_EXPIRED'
+  ) {
+    hint = 'TLS sertifikası doğrulanamadı; geçerli bir Tailscale HTTPS sertifikası veya http:// kullanın.';
+  } else if (code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') {
+    hint = 'Sunucu yanıt başlığını zamanında göndermedi (uzun üretim); parti boyutunu küçültmeyi deneyin.';
+  } else if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') {
+    hint = 'Sunucuya erişim zaman aşımına uğradı; Tailscale bağlantısını ve güvenlik duvarını kontrol edin.';
+  } else if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') {
+    hint = 'Bağlantı yanıt beklenirken kapandı; sunucu günlüklerini kontrol edin veya parti boyutunu küçültün.';
+  }
+
+  return `Strata sunucusuna ulaşılamadı (${baseUrl}): ${detail}. ${hint}`;
 }
 
 export function maskUrl(urlStr: string): string {
@@ -77,6 +121,7 @@ export function getActiveProvider(): ActiveProviderInfo {
       model: local.model || 'Otomatik Model',
       maskedStrataUrl: maskUrl(local.baseUrl),
       strataEnabled: true,
+      sendUnmasked: Boolean(local.sendUnmasked),
     };
   }
   if (local && local.enabled && (!local.baseUrl || !local.apiKey)) {
@@ -86,6 +131,7 @@ export function getActiveProvider(): ActiveProviderInfo {
       model: null,
       maskedStrataUrl: local.baseUrl ? maskUrl(local.baseUrl) : null,
       strataEnabled: true,
+      sendUnmasked: false,
     };
   }
   if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5) {
@@ -95,6 +141,7 @@ export function getActiveProvider(): ActiveProviderInfo {
       model: 'gemini-helium',
       maskedStrataUrl: null,
       strataEnabled: false,
+      sendUnmasked: false,
     };
   }
   return {
@@ -103,6 +150,7 @@ export function getActiveProvider(): ActiveProviderInfo {
     model: null,
     maskedStrataUrl: null,
     strataEnabled: false,
+    sendUnmasked: false,
   };
 }
 
@@ -163,23 +211,10 @@ export async function testStrataConnection(
       maskedKey: maskApiKey(apiKey),
     };
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error(
-        'Strata sunucusuna bağlantı zaman aşımına uğradı (12 sn). Tailscale MagicDNS bağlantısını ve port bilgisini kontrol edin.',
-      );
-    }
     if (err instanceof Error && err.message.startsWith('Strata')) {
       throw err;
     }
-    const detail = err instanceof Error ? err.message : 'Ağ hatası';
-    const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
-    const dnsHint =
-      causeCode === 'ENOTFOUND' || detail.includes('ENOTFOUND')
-        ? ' MagicDNS adı çözümlenemedi; Tailscale istemcisinin açık ve MagicDNS’in etkin olduğundan emin olun.'
-        : ' Tailscale bağlantısının ve protokolün (http:// veya https://) doğru olduğundan emin olun.';
-    throw new Error(
-      `Strata sunucusuna ulaşılamadı (${baseUrl}): ${detail}.${dnsHint}`,
-    );
+    throw new Error(formatStrataFetchError(err, baseUrl, 12));
   } finally {
     clearTimeout(timeout);
   }
@@ -201,8 +236,9 @@ export async function callLLMForMatching(params: {
     }
     const baseUrl = validateStrataBaseUrl(local.baseUrl);
     const model = local.model || 'default';
+    const timeoutMs = 300000;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const res = await fetch(`${baseUrl}/chat/completions`, {
@@ -241,13 +277,11 @@ export async function callLLMForMatching(params: {
       }
       return { rawText, provider: 'strata', model };
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('Strata yanıtı zaman aşımına uğradı (120 sn).');
+      if (err instanceof Error && err.message.startsWith('Strata')) {
+        throw new Error(`${err.message} (Bulut yedeğine geçilmedi.)`);
       }
       throw new Error(
-        err instanceof Error
-          ? `${err.message} (KVKK güvenliği gereği bulut yedeğine geçilmedi.)`
-          : 'Strata bağlantı hatası.',
+        `${formatStrataFetchError(err, baseUrl, Math.round(timeoutMs / 1000))} (Bulut yedeğine geçilmedi.)`,
       );
     } finally {
       clearTimeout(timeout);

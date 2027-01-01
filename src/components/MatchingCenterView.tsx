@@ -33,6 +33,7 @@ export function MatchingCenterView({
   const [batches, setBatches] = useState<BatchPreviewItem[]>([]);
   const [providerLabel, setProviderLabel] = useState('');
   const [providerMode, setProviderMode] = useState('');
+  const [sendUnmasked, setSendUnmasked] = useState(false);
   const [jobs, setJobs] = useState<MatchingJob[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
@@ -49,6 +50,7 @@ export function MatchingCenterView({
       setBatches(prev.batches);
       setProviderLabel(prev.provider.providerLabel);
       setProviderMode(prev.provider.mode);
+      setSendUnmasked(prev.provider.mode === 'strata' && Boolean(prev.provider.sendUnmasked));
       setJobs(jobsRes.jobs);
       setActiveJobId(jobsRes.queue.activeJobId);
     } catch (err) {
@@ -122,7 +124,9 @@ export function MatchingCenterView({
             Eşleştirme Merkezi
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Tek iş parçacıklı (1-thread) sıralı kuyruk, anonim CAND_xxxx partileri ve şeffaf JSON denetimi.
+            {sendUnmasked
+              ? 'Tek iş parçacıklı (1-thread) sıralı kuyruk, maskelemesiz yerel Strata modu ve şeffaf JSON denetimi.'
+              : 'Tek iş parçacıklı (1-thread) sıralı kuyruk, anonim CAND_xxxx partileri ve şeffaf JSON denetimi.'}
           </p>
         </div>
 
@@ -284,7 +288,9 @@ export function MatchingCenterView({
           >
             <span className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-              Strata'ya Giden Anonim JSON Önizleme (Sadece CAND_xxxx — Gerçek isim/e-posta/tel yok)
+              {sendUnmasked
+                ? "Yerel Strata'ya Giden Maskelemesiz JSON Önizleme (Ad soyad, kurum ve ham metinler dahil)"
+                : "Strata'ya Giden Anonim JSON Önizleme (Sadece CAND_xxxx — Gerçek isim/e-posta/tel yok)"}
             </span>
             {showJsonPreview ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </button>
@@ -339,7 +345,9 @@ export function MatchingCenterView({
                 <div className="grid gap-4 lg:grid-cols-2">
                   <div>
                     <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Gönderilen Anonim İstek (CAND_xxxx)
+                      {sendUnmasked
+                        ? 'Gönderilen İstek (Maskelemesiz Yerel Mod)'
+                        : 'Gönderilen Anonim İstek (CAND_xxxx)'}
                     </p>
                     <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
                       {log.sanitized_request_json}

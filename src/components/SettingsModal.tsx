@@ -16,6 +16,7 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [model, setModel] = useState('');
+  const [sendUnmasked, setSendUnmasked] = useState(false);
   const [detectedModels, setDetectedModels] = useState<string[]>([]);
   const [busy, setBusy] = useState<'test' | 'save' | 'clear' | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
@@ -25,6 +26,7 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
     setBaseUrl(settings.strata.baseUrl || '');
     setModel(settings.strata.model || '');
     setApiKey(settings.strata.hasApiKey ? settings.strata.maskedApiKey : '');
+    setSendUnmasked(Boolean(settings.strata.sendUnmasked));
     setFeedback(null);
     setDetectedModels([]);
     setActiveTab('strata');
@@ -38,7 +40,7 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
     setBusy('test');
     setFeedback(null);
     try {
-      const res = await api.testStrata(baseUrl, apiKey);
+      const res = await api.testStrata(baseUrl, apiKey, sendUnmasked);
       setBaseUrl(res.baseUrl);
       setModel(res.detectedModel);
       setApiKey(res.maskedApiKey);
@@ -59,7 +61,7 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
     setBusy('save');
     setFeedback(null);
     try {
-      await api.saveStrata(baseUrl, model, apiKey);
+      await api.saveStrata(baseUrl, model, apiKey, sendUnmasked);
       setFeedback({
         type: 'ok',
         text: 'Strata bağlantısı .local-config.json dosyasına kaydedildi.',
@@ -83,6 +85,7 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
       setBaseUrl('');
       setApiKey('');
       setModel('');
+      setSendUnmasked(false);
       setDetectedModels([]);
       setFeedback({
         type: 'ok',
@@ -166,14 +169,32 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
         ) : (
         <>
         <div className="space-y-5 px-6 py-5">
-          <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-3.5 text-sm text-teal-900 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-200">
+          <div
+            className={`rounded-lg border p-3.5 text-sm ${
+              sendUnmasked
+                ? 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200'
+                : 'border-teal-200 bg-teal-50/70 text-teal-900 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-200'
+            }`}
+          >
             <div className="flex items-start gap-2.5">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+              {sendUnmasked ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              ) : (
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+              )}
               <div className="space-y-1">
                 <p className="font-medium">
-                  Unmasked CSV yalnızca bu Mac'te kalır; Strata'ya sadece anonim CAND_xxxx gider.
+                  {sendUnmasked
+                    ? 'Maskelemesiz yerel mod etkin: Öğrenci adları, kurum ve ham metinler yalnızca yerel Strata sunucunuza gönderilir.'
+                    : "Unmasked CSV yalnızca bu Mac'te kalır; Strata'ya sadece anonim CAND_xxxx gider."}
                 </p>
-                <p className="text-xs text-teal-800/90 dark:text-teal-300/90">
+                <p
+                  className={`text-xs ${
+                    sendUnmasked
+                      ? 'text-amber-800/90 dark:text-amber-300/90'
+                      : 'text-teal-800/90 dark:text-teal-300/90'
+                  }`}
+                >
                   Strata etkinleştirildiğinde sistem otomatik olarak Gemini veya başka bir bulut API'sine asla geri dönmez.
                 </p>
               </div>
@@ -269,6 +290,24 @@ export function SettingsModal({ open, onClose, settings, onUpdated }: SettingsMo
                 />
               )}
             </div>
+
+            <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={sendUnmasked}
+                onChange={(e) => setSendUnmasked(e.target.checked)}
+                disabled={!isLoopback}
+                className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 disabled:opacity-60"
+              />
+              <span>
+                <span className="font-medium text-slate-900 dark:text-slate-100">
+                  Yerel Strata sunucusuna maskelemesiz gönder
+                </span>
+                <span className="mt-0.5 block text-slate-500 dark:text-slate-400">
+                  Ad soyad, kurum ve ham proje metinleri doğrudan yerel Strata'ya gider (takım eşleştirme anahtarı olarak benzersiz CAND_xxxx kodu korunur). Bulut önizlemede (Gemini) bu ayar asla etkinleşmez.
+                </span>
+              </span>
+            </label>
           </div>
 
           {feedback && (

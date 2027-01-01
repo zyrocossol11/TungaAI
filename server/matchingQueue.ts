@@ -30,13 +30,35 @@ export function getQueueStatus() {
   };
 }
 
-export function buildSanitizedBatchPayload(
+export function buildBatchCandidatePayload(
   students: StudentRecord[],
   batchAnonMap: Map<string, string>,
+  sendUnmasked: boolean,
 ) {
   return students.map((s) => {
     const anonId = batchAnonMap.get(s.id) || s.filter_payload.anon_id;
-    // Double-scrub right before leaving the Mac to guarantee zero PII leakage
+    if (sendUnmasked) {
+      const raw = s.raw_vector_text_fields || s.vector_text_fields;
+      return {
+        anon_id: anonId,
+        real_name: s.private_vault.real_name,
+        institution_name: s.private_vault.institution_name,
+        ...(s.private_vault.email ? { email: s.private_vault.email } : {}),
+        ...(s.private_vault.phone ? { phone: s.private_vault.phone } : {}),
+        role_preferences: s.filter_payload.role_preferences,
+        skills: s.filter_payload.skills,
+        grade_band: s.filter_payload.grade_band,
+        track: s.filter_payload.track,
+        institution_code: s.filter_payload.institution_code,
+        weekly_hours: s.filter_payload.weekly_hours,
+        project_idea: raw.project_idea,
+        problem_interest: raw.problem_interest,
+        team_expectation: raw.team_expectation,
+        portfolio_summary: raw.portfolio_summary,
+      };
+    }
+
+    // Default strict anonymization (ALWAYS enforced for Gemini cloud preview)
     const { scrubbed } = scrubVectorFields(s.vector_text_fields, {
       realName: s.private_vault.real_name,
       institutionName: s.private_vault.institution_name,
@@ -57,17 +79,29 @@ export function buildSanitizedBatchPayload(
   });
 }
 
+export function buildSanitizedBatchPayload(
+  students: StudentRecord[],
+  batchAnonMap: Map<string, string>,
+) {
+  return buildBatchCandidatePayload(students, batchAnonMap, false);
+}
+
 function buildPrompts(params: {
   poolLabel: string;
-  candidates: ReturnType<typeof buildSanitizedBatchPayload>;
+  candidates: ReturnType<typeof buildBatchCandidatePayload>;
   similarityHints: Array<{ pair: [string, string]; similarity: number }>;
   ragChunks: Array<{ title: string; text: string; score: number }>;
   rules: ReturnType<typeof getStore>['rules'];
+  unmasked: boolean;
   retryErrors?: string[];
 }) {
+  const privacyLine = params.unmasked
+    ? 'Yerel sunucu modundasın; öğrenci ad soyad ve kurum bilgileri açık verilmiştir. Ancak JSON içindeki member_ids ve roles anahtarlarında her öğrencinin benzersiz CAND_xxxx anon_id kodunu kullan.'
+    : 'Sana yalnızca anonim CAND_xxxx aday kodları verilir. Gerçek isim isteme veya uydurma.';
+
   const systemPrompt = `Sen bir BİLSEM, Teknofest ve TÜBİTAK öğrenci proje takımı eşleştirme uzmanısın.
 Yalnızca geçerli tek bir JSON nesnesi döndür; açıklama veya markdown metni ekleme.
-Sana yalnızca anonim CAND_xxxx aday kodları verilir. Gerçek isim isteme veya uydurma.
+${privacyLine}
 Her aday en fazla BİR takıma atanabilir. Takım üye sayıları [${params.rules.min_team_size}, ${params.rules.max_team_size}] aralığında olmalıdır.
 Döndürülecek JSON şeması:
 {
@@ -115,6 +149,8 @@ Döndürülecek JSON şeması:
 
 export function previewMatchingBatches() {
   const store = getStore();
+  const provider = getActiveProvider();
+  const sendUnmasked = provider.mode === 'strata' && Boolean(provider.sendUnmasked);
   const batches = buildMatchingBatches(store.students, store.rules);
   const usedAnon = new Set<string>();
   return batches.map((b, idx) => {
@@ -122,7 +158,7 @@ export function previewMatchingBatches() {
     for (const s of b.students) {
       anonMap.set(s.id, generateAnonId(usedAnon));
     }
-    const candidates = buildSanitizedBatchPayload(b.students, anonMap);
+    const candidates = buildBatchCandidatePayload(b.students, anonMap, sendUnmasked);
     const queryText = b.students.map((s) => buildStudentVectorText(s)).join(' ');
     const rag = retrieveRelevantChunks(queryText, store.regulations, b.track, 4);
     const hints = computeBatchSimilaritySummary(b.students, anonMap);
@@ -132,6 +168,7 @@ export function previewMatchingBatches() {
       similarityHints: hints,
       ragChunks: rag,
       rules: store.rules,
+      unmasked: sendUnmasked,
     });
     return {
       batch_index: idx + 1,
@@ -237,8 +274,13 @@ async function runSingleJob(jobId: string): Promise<void> {
       }
       totalEphemeral += idToAnon.size;
 
+      const providerNow = getActiveProvider();
+      const sendUnmasked =
+        job.provider === 'strata' &&
+        providerNow.mode === 'strata' &&
+        Boolean(providerNow.sendUnmasked);
       const allowedAnonIds = Array.from(anonToId.keys());
-      const candidates = buildSanitizedBatchPayload(batch.students, idToAnon);
+      const candidates = buildBatchCandidatePayload(batch.students, idToAnon, sendUnmasked);
       const queryText = batch.students.map((s) => buildStudentVectorText(s)).join(' ');
       const ragChunks = retrieveRelevantChunks(queryText, store.regulations, batch.track, 4);
       const simHints = computeBatchSimilaritySummary(batch.students, idToAnon);
@@ -268,6 +310,7 @@ async function runSingleJob(jobId: string): Promise<void> {
           similarityHints: simHints,
           ragChunks,
           rules: store.rules,
+          unmasked: sendUnmasked,
           retryErrors: attempt === 2 ? lastErrors : undefined,
         });
         lastSanitizedReq = sanitizedRequestJson;
