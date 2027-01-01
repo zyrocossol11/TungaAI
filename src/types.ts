@@ -6,6 +6,35 @@ export const ALL_ROLES: RoleType[] = ['Yazılım', 'Donanım', 'Tasarım', 'Ara�
 export const ALL_GRADE_BANDS: GradeBand[] = ['Ortaokul', 'Lise'];
 export const ALL_TRACKS: TrackType[] = ['Teknofest', 'BİLSEM', 'TÜBİTAK'];
 
+export type StaffRole = 'admin' | 'client';
+export const DEMO_DATASET_ID = '__demo__';
+
+export interface StaffAccount {
+  id: string;
+  username: string;
+  display_name: string;
+  role: StaffRole;
+  password_hash: string;
+  allowed_file_ids: string[];
+  allow_all_files: boolean;
+  created_at: string;
+  updated_at: string;
+  last_seen_at?: string;
+}
+
+export interface PublicStaffUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: StaffRole;
+  allowed_file_ids: string[];
+  allow_all_files: boolean;
+  created_at: string;
+  updated_at: string;
+  last_seen_at?: string;
+  is_online: boolean;
+}
+
 export interface PrivateVault {
   real_name: string;
   email: string;
@@ -76,6 +105,68 @@ export interface HardFilterRules {
 
 export type TeamStatus = 'proposed' | 'approved' | 'hold';
 
+export interface RoadmapPhase {
+  order: number;
+  title: string;
+  duration: string;
+  goal: string;
+  deliverables: string[];
+}
+
+export interface MemberTaskStep {
+  order: number;
+  action: string;
+  research_topic: string;
+  deliverable: string;
+  duration: string;
+}
+
+export interface MemberRoadmapTask {
+  student_id: string;
+  anon_id: string;
+  display_name: string;
+  role: string;
+  steps: MemberTaskStep[];
+}
+
+export interface EvaluationCriterion {
+  criterion: string;
+  weight: string;
+  tip: string;
+}
+
+export interface PreEvaluationSection {
+  section: string;
+  limit_note: string;
+  guidance: string;
+  starter_text: string;
+  checklist: string[];
+}
+
+export interface WebSourceRef {
+  title: string;
+  url: string;
+}
+
+export interface TeamRoadmap {
+  competition_name: string;
+  category: string;
+  summary: string;
+  generated_at: string;
+  provider_used: string;
+  web_grounded: boolean;
+  web_sources: WebSourceRef[];
+  format_overview: {
+    document_type: string;
+    key_rules: string[];
+    disqualification_warnings: string[];
+    evaluation_criteria: EvaluationCriterion[];
+  };
+  phases: RoadmapPhase[];
+  member_tasks: MemberRoadmapTask[];
+  pre_evaluation_template: PreEvaluationSection[];
+}
+
 export interface TeamMember {
   student_id: string;
   anon_id: string;
@@ -100,13 +191,14 @@ export interface TeamRecord {
   grade_band: GradeBand;
   shared_vision_score: number;
   roles: Record<string, string>;
-  member_ids: string[]; // internal student IDs
-  member_anon_map: Record<string, string>; // student_id -> batch anon_id
+  member_ids: string[];
+  member_anon_map: Record<string, string>;
   rationale: string;
   status: TeamStatus;
   created_at: string;
   updated_at: string;
   rag_titles: string[];
+  roadmap?: TeamRoadmap;
 }
 
 export interface TeamViewRecord {
@@ -122,6 +214,40 @@ export interface TeamViewRecord {
   created_at: string;
   updated_at: string;
   members: TeamMember[];
+  roadmap?: TeamRoadmap;
+}
+
+export type EditProposalType =
+  | 'rename_team'
+  | 'set_team_status'
+  | 'add_member'
+  | 'remove_member'
+  | 'change_member_role'
+  | 'update_rationale'
+  | 'update_competition_name'
+  | 'update_roadmap_phase'
+  | 'update_member_task';
+
+export interface EditProposal {
+  id: string;
+  type: EditProposalType;
+  summary: string;
+  team_id: string;
+  team_name: string;
+  field_label: string;
+  before_value: string;
+  after_value: string;
+  rationale: string;
+  payload: Record<string, unknown>;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  created_at: string;
+  proposal?: EditProposal | null;
+  proposal_status?: 'pending' | 'accepted' | 'rejected' | 'revised';
 }
 
 export type JobStage =
@@ -210,6 +336,7 @@ export interface HealthResponse {
   counts: {
     students: number;
     teams: number;
+    approvedTeams: number;
     regulations: number;
   };
   isLoopbackRequest: boolean;
@@ -233,6 +360,16 @@ export interface StoreSchema {
   unmatched_student_ids: string[];
   jobs: MatchingJob[];
   institution_codes: Record<string, string>;
+  staff: StaffAccount[];
+  admin_username?: string;
+  admin_credential_hash?: string;
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  adminUsesEnv: boolean;
+  authenticated: boolean;
+  user: PublicStaffUser | null;
 }
 
 export type PrivacyViewMode = 'anon' | 'masked' | 'local';

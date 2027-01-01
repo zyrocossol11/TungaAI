@@ -54,6 +54,10 @@ export function getStore(): StoreSchema {
       unmatched_student_ids: Array.isArray(parsed.unmatched_student_ids) ? parsed.unmatched_student_ids : [],
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       institution_codes: parsed.institution_codes || {},
+      staff: Array.isArray(parsed.staff) ? parsed.staff : [],
+      admin_username: typeof parsed.admin_username === 'string' ? parsed.admin_username : undefined,
+      admin_credential_hash:
+        typeof parsed.admin_credential_hash === 'string' ? parsed.admin_credential_hash : undefined,
     };
     return cachedStore;
   } catch {

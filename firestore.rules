@@ -1,0 +1,323 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Reusable Hardened Helpers
+    // ------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'aksakalliajandede007@gmail.com';
+    }
+
+    function isOwner(ownerId) {
+      return isVerifiedUser() && request.auth.uid == ownerId;
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap)
+    // ------------------------------------------------------------------
+    function isValidBackupMeta(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'workspaceLabel',
+          'studentCount',
+          'teamCount',
+          'approvedTeamCount',
+          'payloadVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'workspaceLabel',
+          'studentCount',
+          'teamCount',
+          'approvedTeamCount',
+          'payloadVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.workspaceLabel is string && data.workspaceLabel.size() >= 1 && data.workspaceLabel.size() <= 120
+        && data.studentCount is number && data.studentCount >= 0 && data.studentCount <= 10000
+        && data.teamCount is number && data.teamCount >= 0 && data.teamCount <= 2000
+        && data.approvedTeamCount is number && data.approvedTeamCount >= 0 && data.approvedTeamCount <= 2000
+        && data.payloadVersion is number && data.payloadVersion >= 1 && data.payloadVersion <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamBackup(data, ownerId, teamId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'teamId',
+          'teamName',
+          'track',
+          'gradeBand',
+          'sharedVisionScore',
+          'status',
+          'rationale',
+          'memberCodes',
+          'memberRoles',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'teamId',
+          'teamName',
+          'track',
+          'gradeBand',
+          'sharedVisionScore',
+          'status',
+          'rationale',
+          'memberCodes',
+          'memberRoles',
+          'roadmapSummary',
+          'competitionName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && data.teamId == teamId
+        && isValidId(data.ownerId)
+        && isValidId(data.teamId)
+        && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 160
+        && data.track is string && data.track.size() >= 1 && data.track.size() <= 64
+        && (data.gradeBand == 'Ortaokul' || data.gradeBand == 'Lise')
+        && data.sharedVisionScore is number && data.sharedVisionScore >= 0 && data.sharedVisionScore <= 100
+        && (data.status == 'proposed' || data.status == 'approved' || data.status == 'hold')
+        && data.rationale is string && data.rationale.size() <= 4000
+        && data.memberCodes is list && data.memberCodes.size() <= 12
+        && (data.memberCodes.size() == 0 || data.memberCodes[0] is string)
+        && data.memberRoles is map && data.memberRoles.size() <= 12
+        && (!('roadmapSummary' in data) || (data.roadmapSummary is string && data.roadmapSummary.size() <= 4000))
+        && (!('competitionName' in data) || (data.competitionName is string && data.competitionName.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCandidateBackup(data, ownerId, anonId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'anonId',
+          'gradeBand',
+          'track',
+          'institutionCode',
+          'weeklyHours',
+          'rolePreferences',
+          'skills',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'anonId',
+          'gradeBand',
+          'track',
+          'institutionCode',
+          'weeklyHours',
+          'rolePreferences',
+          'skills',
+          'datasetLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && data.anonId == anonId
+        && isValidId(data.ownerId)
+        && isValidId(data.anonId)
+        && (data.gradeBand == 'Ortaokul' || data.gradeBand == 'Lise')
+        && data.track is string && data.track.size() >= 1 && data.track.size() <= 64
+        && data.institutionCode is string && data.institutionCode.size() >= 1 && data.institutionCode.size() <= 64
+        && data.weeklyHours is number && data.weeklyHours >= 1 && data.weeklyHours <= 60
+        && data.rolePreferences is list && data.rolePreferences.size() <= 8
+        && (data.rolePreferences.size() == 0 || data.rolePreferences[0] is string)
+        && data.skills is list && data.skills.size() <= 24
+        && (data.skills.size() == 0 || data.skills[0] is string)
+        && (!('datasetLabel' in data) || (data.datasetLabel is string && data.datasetLabel.size() <= 160))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPresence(data, ownerId, staffId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'staffId',
+          'displayName',
+          'role',
+          'isOnline',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'staffId',
+          'displayName',
+          'role',
+          'isOnline',
+          'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && data.staffId == staffId
+        && isValidId(data.ownerId)
+        && isValidId(data.staffId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (data.role == 'admin' || data.role == 'client')
+        && data.isOnline is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Anonymized Cloud Backup Collections
+    // ------------------------------------------------------------------
+    match /backups/{ownerId} {
+      allow get: if isValidId(ownerId) && (isOwner(ownerId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(ownerId)
+        && isOwner(ownerId)
+        && isValidBackupMeta(incoming(), ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(ownerId)
+        && (isOwner(ownerId) || isAdmin())
+        && isValidBackupMeta(incoming(), ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'workspaceLabel',
+          'studentCount',
+          'teamCount',
+          'approvedTeamCount',
+          'payloadVersion',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(ownerId) && (isOwner(ownerId) || isAdmin());
+
+      // Teams subcollection (Master Gate checks parent backup exists)
+      match /teams/{teamId} {
+        allow get: if isValidId(ownerId) && isValidId(teamId) && (isOwner(ownerId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(ownerId) && isValidId(teamId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidTeamBackup(incoming(), ownerId, teamId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/backups/$(ownerId));
+
+        allow update: if isValidId(ownerId) && isValidId(teamId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidTeamBackup(incoming(), ownerId, teamId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().teamId == existing().teamId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'teamName',
+            'track',
+            'gradeBand',
+            'sharedVisionScore',
+            'status',
+            'rationale',
+            'memberCodes',
+            'memberRoles',
+            'roadmapSummary',
+            'competitionName',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(ownerId) && isValidId(teamId) && (isOwner(ownerId) || isAdmin());
+      }
+
+      // Candidates subcollection (strictly scrubbed CAND_xxxx records)
+      match /candidates/{anonId} {
+        allow get: if isValidId(ownerId) && isValidId(anonId) && (isOwner(ownerId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(ownerId) && isValidId(anonId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidCandidateBackup(incoming(), ownerId, anonId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/backups/$(ownerId));
+
+        allow update: if isValidId(ownerId) && isValidId(anonId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidCandidateBackup(incoming(), ownerId, anonId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().anonId == existing().anonId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'gradeBand',
+            'track',
+            'institutionCode',
+            'weeklyHours',
+            'rolePreferences',
+            'skills',
+            'datasetLabel',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(ownerId) && isValidId(anonId) && (isOwner(ownerId) || isAdmin());
+      }
+
+      // Presence subcollection (online/offline staff tracking)
+      match /presence/{staffId} {
+        allow get: if isValidId(ownerId) && isValidId(staffId) && (isOwner(ownerId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(ownerId) && isValidId(staffId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidPresence(incoming(), ownerId, staffId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/backups/$(ownerId));
+
+        allow update: if isValidId(ownerId) && isValidId(staffId)
+          && (isOwner(ownerId) || isAdmin())
+          && isValidPresence(incoming(), ownerId, staffId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().staffId == existing().staffId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'role',
+            'isOnline',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(ownerId) && isValidId(staffId) && (isOwner(ownerId) || isAdmin());
+      }
+    }
+  }
+}

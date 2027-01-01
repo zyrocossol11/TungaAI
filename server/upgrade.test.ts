@@ -1,0 +1,235 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  filterStudentsByAccess,
+  filterTeamsByAccess,
+  hashPassword,
+  sortTeamsDescending,
+  timingSafeStringEqual,
+  verifyPassword,
+} from './auth';
+import { sanitizeCompetitionQuery } from './roadmapEngine';
+import { applyEditProposal } from './assistantEngine';
+import { buildSeedStore } from './seedData';
+import { DEMO_DATASET_ID, type EditProposal, type TeamRecord } from '../src/types';
+
+test('hashPassword and verifyPassword securely hash and check passwords using scrypt', () => {
+  const secret = 'test-pass-' + Math.random().toString(36).slice(2);
+  const hash = hashPassword(secret);
+  assert.ok(hash.startsWith('scrypt:'));
+  assert.equal(hash.includes(secret), false);
+  assert.equal(verifyPassword(secret, hash), true);
+  assert.equal(verifyPassword('wrong-password', hash), false);
+  assert.equal(verifyPassword('', hash), false);
+  assert.equal(verifyPassword(secret, 'plain-text-hash'), false);
+});
+
+test('timingSafeStringEqual handles equal, different, and length-mismatched strings', () => {
+  assert.equal(timingSafeStringEqual('AlphaUser', 'AlphaUser'), true);
+  assert.equal(timingSafeStringEqual('AlphaUser', 'BetaUser1'), false);
+  assert.equal(timingSafeStringEqual('short', 'much-longer-string'), false);
+});
+
+test('sortTeamsDescending sorts teams from 100% down to 0% with Turkish tie-break', () => {
+  const input = [
+    { team_name: 'Zeta', shared_vision_score: 72 },
+    { team_name: 'Beta', shared_vision_score: 96 },
+    { team_name: 'Alfa', shared_vision_score: 96 },
+    { team_name: 'İleri', shared_vision_score: 100 },
+    { team_name: 'Gama', shared_vision_score: 45 },
+  ];
+  const sorted = sortTeamsDescending(input);
+  assert.deepEqual(
+    sorted.map((t) => `${t.team_name}:${t.shared_vision_score}`),
+    ['İleri:100', 'Alfa:96', 'Beta:96', 'Zeta:72', 'Gama:45'],
+  );
+  // Original array must stay unchanged
+  assert.equal(input[0].team_name, 'Zeta');
+});
+
+test('filterStudentsByAccess and filterTeamsByAccess enforce per-file RBAC', () => {
+  const store = buildSeedStore();
+  const s1 = store.students[0];
+  const s2 = store.students[1];
+  const s3 = store.students[2];
+
+  const importedFiles = [
+    {
+      id: 'imp_a',
+      file_name: 'dosya_a.csv',
+      imported_at: new Date().toISOString(),
+      count: 1,
+      student_ids: [s1.id],
+    },
+    {
+      id: 'imp_b',
+      file_name: 'dosya_b.csv',
+      imported_at: new Date().toISOString(),
+      count: 1,
+      student_ids: [s2.id],
+    },
+  ];
+
+  const teams: TeamRecord[] = [
+    {
+      id: 'team_a',
+      job_id: 'job_test',
+      team_name: 'Takım A',
+      member_ids: [s1.id],
+      member_anon_map: { [s1.id]: s1.filter_payload.anon_id },
+      shared_vision_score: 90,
+      roles: { [s1.id]: 'Yazılım' },
+      rationale: 'A',
+      rag_titles: [],
+      status: 'proposed',
+      track: 'Teknofest',
+      grade_band: 'Lise',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    {
+      id: 'team_b',
+      job_id: 'job_test',
+      team_name: 'Takım B',
+      member_ids: [s2.id],
+      member_anon_map: { [s2.id]: s2.filter_payload.anon_id },
+      shared_vision_score: 85,
+      roles: { [s2.id]: 'Tasarım' },
+      rationale: 'B',
+      rag_titles: [],
+      status: 'approved',
+      track: 'Teknofest',
+      grade_band: 'Lise',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ];
+
+  const clientOnlyA = {
+    role: 'client' as const,
+    allow_all_files: false,
+    allowed_file_ids: ['imp_a'],
+  };
+  const clientAll = {
+    role: 'client' as const,
+    allow_all_files: true,
+    allowed_file_ids: [],
+  };
+  const clientDemo = {
+    role: 'client' as const,
+    allow_all_files: false,
+    allowed_file_ids: [DEMO_DATASET_ID],
+  };
+
+  assert.deepEqual(
+    filterStudentsByAccess([s1, s2, s3], importedFiles, clientOnlyA).map((s) => s.id),
+    [s1.id],
+  );
+  assert.deepEqual(
+    filterStudentsByAccess([s1, s2, s3], importedFiles, clientDemo).map((s) => s.id),
+    [s3.id],
+  );
+  assert.equal(filterStudentsByAccess([s1, s2, s3], importedFiles, clientAll).length, 3);
+  assert.deepEqual(
+    filterTeamsByAccess(teams, [s1, s2, s3], importedFiles, clientOnlyA).map((t) => t.id),
+    ['team_a'],
+  );
+  assert.equal(filterTeamsByAccess(teams, [s1, s2, s3], importedFiles, clientAll).length, 2);
+});
+
+test('sanitizeCompetitionQuery scrubs emails, phones, numeric IDs, and links before web search', () => {
+  const res = sanitizeCompetitionQuery(
+    'IEEE ICRA 2026 ali@okul.edu.tr 0532 123 45 67 12345678901 https://ornek.com',
+    'Robotik @ali_dev',
+  );
+  assert.equal(res.cleanName.includes('ali@okul.edu.tr'), false);
+  assert.equal(res.cleanName.includes('0532'), false);
+  assert.equal(res.cleanName.includes('12345678901'), false);
+  assert.equal(res.cleanName.includes('https://'), false);
+  assert.equal(res.cleanCategory.includes('@ali_dev'), false);
+  assert.ok(res.cleanName.includes('IEEE ICRA 2026'));
+  assert.ok(res.query.includes('IEEE ICRA 2026'));
+});
+
+test('applyEditProposal executes permitted team edits, supports undo snapshot, and blocks vault/RBAC violations', () => {
+  const store = buildSeedStore();
+  const s1 = store.students[0];
+  const s2 = store.students[1];
+  const team: TeamRecord = {
+    id: 'team_1',
+    job_id: 'job_test',
+    team_name: 'İlk Takım',
+    member_ids: [s1.id],
+    member_anon_map: { [s1.id]: s1.filter_payload.anon_id },
+    shared_vision_score: 88,
+    roles: { [s1.id]: 'Yazılım' },
+    rationale: 'İlk gerekçe',
+    rag_titles: [],
+    status: 'proposed',
+    track: 'Teknofest',
+    grade_band: 'Lise',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  store.teams = [team];
+  store.unmatched_student_ids = [s2.id];
+
+  // Rename team
+  const renameProp: EditProposal = {
+    id: 'p1',
+    type: 'rename_team',
+    team_id: 'team_1',
+    team_name: 'İlk Takım',
+    summary: 'Takım adını değiştir',
+    field_label: 'Takım Adı',
+    before_value: 'İlk Takım',
+    after_value: 'Kutup İHA',
+    rationale: 'Proje odağını daha iyi yansıtıyor.',
+    payload: { team_name: 'Kutup İHA' },
+  };
+  const r1 = applyEditProposal(store, renameProp, new Set(['team_1']), new Set([s1.id, s2.id]));
+  assert.equal(r1.ok, true);
+  assert.equal(team.team_name, 'Kutup İHA');
+  assert.equal(r1.previousTeamSnapshot?.team_name, 'İlk Takım');
+
+  // Add member
+  const addProp: EditProposal = {
+    id: 'p2',
+    type: 'add_member',
+    team_id: 'team_1',
+    team_name: 'Kutup İHA',
+    summary: 'Üye ekle',
+    field_label: 'Takım Üyesi',
+    before_value: 'Takım dışı',
+    after_value: s2.filter_payload.anon_id,
+    rationale: 'Donanım eksiğini tamamlar.',
+    payload: { student_id: s2.id, role: 'Donanım' },
+  };
+  const r2 = applyEditProposal(store, addProp, new Set(['team_1']), new Set([s1.id, s2.id]));
+  assert.equal(r2.ok, true);
+  assert.ok(team.member_ids.includes(s2.id));
+  assert.equal(team.roles[s2.id], 'Donanım');
+  assert.equal(store.unmatched_student_ids.includes(s2.id), false);
+
+  // Deny RBAC unauthorized team
+  const rDenied = applyEditProposal(store, renameProp, new Set(), new Set([s1.id]));
+  assert.equal(rDenied.ok, false);
+
+  // Deny adding unauthorized student
+  const rDeniedStudent = applyEditProposal(store, addProp, new Set(['team_1']), new Set([s1.id]));
+  assert.equal(rDeniedStudent.ok, false);
+
+  // Reject mutating raw student records
+  const badProp = {
+    id: 'p3',
+    type: 'edit_student_vault',
+    team_id: 'team_1',
+    team_name: 'Kutup İHA',
+    summary: 'Öğrenci adını değiştir',
+    after_value: 'Sahte İsim',
+    payload: { real_name: 'Sahte İsim' },
+  } as unknown as EditProposal;
+  const rVault = applyEditProposal(store, badProp, new Set(['team_1']), new Set([s1.id, s2.id]));
+  assert.equal(rVault.ok, false);
+  assert.equal(store.students[0].private_vault.real_name, s1.private_vault.real_name);
+});

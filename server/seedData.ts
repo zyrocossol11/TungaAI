@@ -356,5 +356,6 @@ Etik ve KVKK Uyumu: Proje formlarında, anketlerde ve dış yapay zeka destekli 
     unmatched_student_ids: [],
     jobs: [],
     institution_codes: institutionCodes,
+    staff: [],
   };
 }

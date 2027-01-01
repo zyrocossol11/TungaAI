@@ -405,7 +405,7 @@ export function ImportRulesView({
             .csv, .xlsx veya .xls dosyasını buraya sürükleyin
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Dosya yalnızca yerel tarayıcınızda ayrıştırılır ve doğrudan Mac'teki store.json'a yazılır.
+            Dosya yalnızca tarayıcınızda işlenir ve yerel sunucuda güvenle saklanır.
           </p>
           <button
             type="button"

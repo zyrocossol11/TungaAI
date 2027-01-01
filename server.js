@@ -1,6 +1,6 @@
 // server.ts
 import "dotenv/config";
-import crypto4 from "node:crypto";
+import crypto6 from "node:crypto";
 import fs3 from "node:fs";
 import path4 from "node:path";
 import express from "express";
@@ -10,51 +10,168 @@ import multer from "multer";
 var ALL_ROLES = ["Yaz\u0131l\u0131m", "Donan\u0131m", "Tasar\u0131m", "Ara\u015Ft\u0131rma", "Sunum"];
 var ALL_GRADE_BANDS = ["Ortaokul", "Lise"];
 var ALL_TRACKS = ["Teknofest", "B\u0130LSEM", "T\xDCB\u0130TAK"];
+var DEMO_DATASET_ID = "__demo__";
 
-// server/documentParser.ts
-import path from "node:path";
-import mammoth from "mammoth";
-import { PDFParse } from "pdf-parse";
-var ALLOWED_DOC_EXTS = /* @__PURE__ */ new Set([".pdf", ".docx", ".txt", ".md"]);
-async function extractTextFromDocument(buffer, originalName) {
-  const safeName = path.basename(originalName || "belge.txt");
-  const ext = path.extname(safeName).toLowerCase();
-  if (!ALLOWED_DOC_EXTS.has(ext)) {
-    throw new Error("Desteklenmeyen dosya t\xFCr\xFC. Sadece PDF, DOCX, TXT veya MD y\xFCkleyebilirsiniz.");
+// server/auth.ts
+import crypto from "node:crypto";
+var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
+var ONLINE_WINDOW_MS = 90 * 1e3;
+var sessions = /* @__PURE__ */ new Map();
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || !storedHash.startsWith("scrypt:")) return false;
+  const parts = storedHash.split(":");
+  if (parts.length !== 3) return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(hexHash, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
   }
-  if (ext === ".txt" || ext === ".md") {
-    const text = buffer.toString("utf8").replace(/^\uFEFF/, "").trim();
-    if (!text) throw new Error("Y\xFCklenen metin dosyas\u0131 bo\u015F.");
-    return { text, fileName: safeName, ext };
+}
+function timingSafeStringEqual(a, b) {
+  const bufA = Buffer.from(a || "", "utf8");
+  const bufB = Buffer.from(b || "", "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+function isStaffOnline(lastSeenAt, nowMs = Date.now()) {
+  if (!lastSeenAt) return false;
+  const ts = typeof lastSeenAt === "number" ? lastSeenAt : Date.parse(lastSeenAt);
+  if (!Number.isFinite(ts)) return false;
+  return nowMs - ts <= ONLINE_WINDOW_MS;
+}
+function createSession(user) {
+  const now = Date.now();
+  const token = crypto.randomBytes(32).toString("hex");
+  const info = {
+    token,
+    userId: user.id,
+    username: user.username,
+    displayName: user.display_name,
+    role: user.role,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+    lastSeenAt: now
+  };
+  sessions.set(token, info);
+  return info;
+}
+function getSessionByToken(token) {
+  if (!token) return null;
+  const info = sessions.get(token);
+  if (!info) return null;
+  if (Date.now() > info.expiresAt) {
+    sessions.delete(token);
+    return null;
   }
-  if (ext === ".docx") {
-    const result = await mammoth.extractRawText({ buffer });
-    const text = (result.value || "").trim();
-    if (!text) throw new Error("DOCX dosyas\u0131ndan okunabilir metin \xE7\u0131kar\u0131lamad\u0131.");
-    return { text, fileName: safeName, ext };
-  }
-  if (ext === ".pdf") {
-    const parser = new PDFParse({ data: buffer });
-    try {
-      const result = await parser.getText();
-      const text = (result.text || "").trim();
-      if (!text) {
-        throw new Error("PDF taranm\u0131\u015F g\xF6rsel olabilir; okunabilir metin bulunamad\u0131. Metni yap\u0131\u015Ft\u0131rarak ekleyebilirsiniz.");
-      }
-      return { text, fileName: safeName, ext };
-    } finally {
-      await parser.destroy().catch(() => {
-      });
+  return info;
+}
+function touchSession(token) {
+  const info = getSessionByToken(token);
+  if (!info) return null;
+  info.lastSeenAt = Date.now();
+  return info;
+}
+function deleteSession(token) {
+  if (token) sessions.delete(token);
+}
+function deleteSessionsForUser(userId) {
+  for (const [token, info] of sessions.entries()) {
+    if (info.userId === userId) {
+      sessions.delete(token);
     }
   }
-  throw new Error("Dosya okunamad\u0131.");
+}
+function getActiveOnlineUserIds(nowMs = Date.now()) {
+  const online = /* @__PURE__ */ new Set();
+  for (const [token, info] of sessions.entries()) {
+    if (nowMs > info.expiresAt) {
+      sessions.delete(token);
+      continue;
+    }
+    if (nowMs - info.lastSeenAt <= ONLINE_WINDOW_MS) {
+      online.add(info.userId);
+    }
+  }
+  return online;
+}
+function toPublicStaffUser(account, onlineIds) {
+  const isOnline = (onlineIds ? onlineIds.has(account.id) : false) || isStaffOnline(account.last_seen_at);
+  return {
+    id: account.id,
+    username: account.username,
+    display_name: account.display_name,
+    role: account.role,
+    allowed_file_ids: Array.isArray(account.allowed_file_ids) ? account.allowed_file_ids : [],
+    allow_all_files: Boolean(account.allow_all_files),
+    created_at: account.created_at,
+    updated_at: account.updated_at,
+    last_seen_at: account.last_seen_at,
+    is_online: isOnline
+  };
+}
+function canUserAccessDataset(user, datasetId) {
+  if (user.role === "admin" || user.allow_all_files) return true;
+  return user.allowed_file_ids.includes(datasetId);
+}
+function buildStudentDatasetMap(importedFiles) {
+  const map = /* @__PURE__ */ new Map();
+  for (const f of importedFiles) {
+    for (const sid of f.student_ids) {
+      let set = map.get(sid);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        map.set(sid, set);
+      }
+      set.add(f.id);
+    }
+  }
+  return map;
+}
+function filterStudentsByAccess(students, importedFiles, user) {
+  if (user.role === "admin" || user.allow_all_files) return students;
+  const studentFileMap = buildStudentDatasetMap(importedFiles);
+  return students.filter((s) => {
+    const fileIds = studentFileMap.get(s.id);
+    if (!fileIds || fileIds.size === 0) {
+      return canUserAccessDataset(user, DEMO_DATASET_ID);
+    }
+    for (const fid of fileIds) {
+      if (canUserAccessDataset(user, fid)) return true;
+    }
+    return false;
+  });
+}
+function filterTeamsByAccess(teams, students, importedFiles, user) {
+  if (user.role === "admin" || user.allow_all_files) return teams;
+  const allowedIds = new Set(
+    filterStudentsByAccess(students, importedFiles, user).map((s) => s.id)
+  );
+  return teams.filter((t) => t.member_ids.some((id) => allowedIds.has(id)));
+}
+function sortTeamsDescending(teams) {
+  return [...teams].sort((a, b) => {
+    const diff = (b.shared_vision_score || 0) - (a.shared_vision_score || 0);
+    if (diff !== 0) return diff;
+    return (a.team_name || "").localeCompare(b.team_name || "", "tr-TR");
+  });
 }
 
-// server/llmAdapter.ts
-import { GoogleGenAI } from "@google/genai";
+// server/assistantEngine.ts
+import crypto3 from "node:crypto";
+import { GoogleGenAI as GoogleGenAI2 } from "@google/genai";
 
 // server/privacy.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 function turkishLower(input) {
   return (input || "").toLocaleLowerCase("tr-TR");
 }
@@ -71,14 +188,14 @@ function maskTurkishName(rawName) {
 }
 function generateAnonId(existing = /* @__PURE__ */ new Set()) {
   for (let i = 0; i < 100; i++) {
-    const hex = crypto.randomBytes(2).toString("hex").toUpperCase();
+    const hex = crypto2.randomBytes(2).toString("hex").toUpperCase();
     const candidate = `CAND_${hex}`;
     if (!existing.has(candidate)) {
       existing.add(candidate);
       return candidate;
     }
   }
-  const fallback = `CAND_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+  const fallback = `CAND_${crypto2.randomBytes(3).toString("hex").toUpperCase()}`;
   existing.add(fallback);
   return fallback;
 }
@@ -279,7 +396,7 @@ function normalizeSkills(raw) {
 
 // server/store.ts
 import fs from "node:fs";
-import path2 from "node:path";
+import path from "node:path";
 
 // server/vectorEngine.ts
 var TURKISH_STOPWORDS = /* @__PURE__ */ new Set([
@@ -1016,26 +1133,27 @@ Etik ve KVKK Uyumu: Proje formlar\u0131nda, anketlerde ve d\u0131\u015F yapay ze
     teams: [],
     unmatched_student_ids: [],
     jobs: [],
-    institution_codes: institutionCodes
+    institution_codes: institutionCodes,
+    staff: []
   };
 }
 
 // server/store.ts
-var PROJECT_ROOT = path2.resolve(process.cwd());
-var DATA_DIR = path2.join(PROJECT_ROOT, "data");
-var STORE_PATH = path2.join(DATA_DIR, "store.json");
-var LOCAL_CONFIG_PATH = path2.join(PROJECT_ROOT, ".local-config.json");
+var PROJECT_ROOT = path.resolve(process.cwd());
+var DATA_DIR = path.join(PROJECT_ROOT, "data");
+var STORE_PATH = path.join(DATA_DIR, "store.json");
+var LOCAL_CONFIG_PATH = path.join(PROJECT_ROOT, ".local-config.json");
 function ensureInsideRoot(targetPath, baseDir) {
-  const resolved = path2.resolve(targetPath);
-  const resolvedBase = path2.resolve(baseDir);
-  if (resolved !== resolvedBase && !resolved.startsWith(resolvedBase + path2.sep)) {
+  const resolved = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  if (resolved !== resolvedBase && !resolved.startsWith(resolvedBase + path.sep)) {
     throw new Error("Ge\xE7ersiz dosya yolu.");
   }
   return resolved;
 }
 function atomicWriteJson(filePath, data) {
   const safePath = ensureInsideRoot(filePath, PROJECT_ROOT);
-  const dir = path2.dirname(safePath);
+  const dir = path.dirname(safePath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -1065,7 +1183,10 @@ function getStore() {
       teams: Array.isArray(parsed.teams) ? parsed.teams : [],
       unmatched_student_ids: Array.isArray(parsed.unmatched_student_ids) ? parsed.unmatched_student_ids : [],
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
-      institution_codes: parsed.institution_codes || {}
+      institution_codes: parsed.institution_codes || {},
+      staff: Array.isArray(parsed.staff) ? parsed.staff : [],
+      admin_username: typeof parsed.admin_username === "string" ? parsed.admin_username : void 0,
+      admin_credential_hash: typeof parsed.admin_credential_hash === "string" ? parsed.admin_credential_hash : void 0
     };
     return cachedStore;
   } catch {
@@ -1123,6 +1244,7 @@ function clearLocalStrataConfig() {
 }
 
 // server/llmAdapter.ts
+import { GoogleGenAI } from "@google/genai";
 function formatStrataFetchError(err, baseUrl, timeoutSeconds) {
   if (err instanceof Error && err.name === "AbortError") {
     return `Strata yan\u0131t\u0131 zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (${timeoutSeconds} sn). Tek thread \xE7al\u0131\u015Fan b\xFCy\xFCk modellerde yan\u0131t uzun s\xFCrebilir; parti boyutunu k\xFC\xE7\xFClt\xFCp (\xF6r. 6\u201310) tekrar deneyin.`;
@@ -1405,6 +1527,387 @@ async function callLLMForMatching(params) {
   return { rawText, provider: "gemini", model: "gemini-helium" };
 }
 
+// server/assistantEngine.ts
+var ALLOWED_PROPOSAL_TYPES = /* @__PURE__ */ new Set([
+  "rename_team",
+  "set_team_status",
+  "add_member",
+  "remove_member",
+  "change_member_role",
+  "update_rationale",
+  "update_competition_name",
+  "update_roadmap_phase",
+  "update_member_task"
+]);
+function applyEditProposal(store, proposal, permittedTeamIds, permittedStudentIds) {
+  if (!proposal || !ALLOWED_PROPOSAL_TYPES.has(proposal.type)) {
+    return {
+      ok: false,
+      error: "Bu de\u011Fi\u015Fiklik t\xFCr\xFC desteklenmiyor. Ham \xF6\u011Frenci verileri g\xFCvenlik gere\u011Fi salt okunurdur."
+    };
+  }
+  const team = store.teams.find((t) => t.id === proposal.team_id);
+  if (!team) {
+    return { ok: false, error: "Hedef tak\u0131m bulunamad\u0131." };
+  }
+  if (!permittedTeamIds.has(team.id)) {
+    return { ok: false, error: "Bu tak\u0131m \xFCzerinde d\xFCzenleme yetkiniz yok." };
+  }
+  const previousTeamSnapshot = JSON.parse(JSON.stringify(team));
+  const payload = proposal.payload || {};
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  switch (proposal.type) {
+    case "rename_team": {
+      const nextName = String(payload.team_name || proposal.after_value || "").trim().slice(0, 120);
+      if (!nextName) return { ok: false, error: "Yeni tak\u0131m ad\u0131 bo\u015F olamaz." };
+      team.team_name = nextName;
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "set_team_status": {
+      const status = String(payload.status || "").trim();
+      if (status !== "approved" && status !== "hold" && status !== "proposed") {
+        return { ok: false, error: "Ge\xE7ersiz tak\u0131m durumu." };
+      }
+      team.status = status;
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "add_member": {
+      const studentId = String(payload.student_id || "").trim();
+      const role = String(payload.role || "Ara\u015Ft\u0131rma").trim().slice(0, 60) || "Ara\u015Ft\u0131rma";
+      const student = store.students.find((s) => s.id === studentId);
+      if (!student) return { ok: false, error: "Eklenecek \xF6\u011Frenci bulunamad\u0131." };
+      if (!permittedStudentIds.has(student.id)) {
+        return { ok: false, error: "Bu \xF6\u011Frenci kayd\u0131na eri\u015Fim yetkiniz yok." };
+      }
+      for (const other of store.teams) {
+        if (other.id !== team.id) {
+          other.member_ids = other.member_ids.filter((id) => id !== studentId);
+          delete other.roles[studentId];
+        }
+      }
+      if (!team.member_ids.includes(studentId)) {
+        team.member_ids.push(studentId);
+      }
+      team.roles[studentId] = role;
+      team.member_anon_map[studentId] = student.filter_payload.anon_id;
+      store.unmatched_student_ids = store.unmatched_student_ids.filter((id) => id !== studentId);
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "remove_member": {
+      const studentId = String(payload.student_id || "").trim();
+      if (!team.member_ids.includes(studentId)) {
+        return { ok: false, error: "\xD6\u011Frenci bu tak\u0131mda bulunmuyor." };
+      }
+      team.member_ids = team.member_ids.filter((id) => id !== studentId);
+      delete team.roles[studentId];
+      if (!store.unmatched_student_ids.includes(studentId)) {
+        store.unmatched_student_ids.push(studentId);
+      }
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "change_member_role": {
+      const studentId = String(payload.student_id || "").trim();
+      const role = String(payload.role || "").trim().slice(0, 60);
+      if (!role) return { ok: false, error: "Yeni rol bo\u015F olamaz." };
+      if (!team.member_ids.includes(studentId)) {
+        return { ok: false, error: "Belirtilen \xF6\u011Frenci bu tak\u0131mda de\u011Fil." };
+      }
+      team.roles[studentId] = role;
+      if (team.roadmap) {
+        const mt = team.roadmap.member_tasks.find((m) => m.student_id === studentId);
+        if (mt) mt.role = role;
+      }
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "update_rationale": {
+      const text = String(payload.rationale || proposal.after_value || "").trim().slice(0, 2e3);
+      if (!text) return { ok: false, error: "Gerek\xE7e metni bo\u015F olamaz." };
+      team.rationale = text;
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "update_competition_name": {
+      const compName = String(payload.competition_name || proposal.after_value || "").trim().slice(0, 140);
+      if (!compName) return { ok: false, error: "Yar\u0131\u015Fma ad\u0131 bo\u015F olamaz." };
+      if (!team.roadmap) {
+        return { ok: false, error: "Bu tak\u0131m i\xE7in hen\xFCz olu\u015Fturulmu\u015F yol haritas\u0131 yok." };
+      }
+      team.roadmap.competition_name = compName;
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "update_roadmap_phase": {
+      if (!team.roadmap) {
+        return { ok: false, error: "Bu tak\u0131m i\xE7in hen\xFCz olu\u015Fturulmu\u015F yol haritas\u0131 yok." };
+      }
+      const order = Number(payload.phase_order) || 1;
+      const phase = team.roadmap.phases.find((p) => p.order === order) || team.roadmap.phases[0];
+      if (!phase) return { ok: false, error: "\u0130lgili yol haritas\u0131 a\u015Famas\u0131 bulunamad\u0131." };
+      if (payload.title) phase.title = String(payload.title).trim().slice(0, 140);
+      if (payload.duration) phase.duration = String(payload.duration).trim().slice(0, 80);
+      if (payload.goal) phase.goal = String(payload.goal).trim().slice(0, 600);
+      if (Array.isArray(payload.deliverables)) {
+        phase.deliverables = payload.deliverables.map((d) => String(d).trim()).filter(Boolean).slice(0, 8);
+      }
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+    case "update_member_task": {
+      if (!team.roadmap) {
+        return { ok: false, error: "Bu tak\u0131m i\xE7in hen\xFCz olu\u015Fturulmu\u015F yol haritas\u0131 yok." };
+      }
+      const studentId = String(payload.student_id || "").trim();
+      const memberTask = team.roadmap.member_tasks.find((m) => m.student_id === studentId) || team.roadmap.member_tasks.find((m) => m.anon_id === String(payload.anon_id || "").trim());
+      if (!memberTask) return { ok: false, error: "\u0130lgili \xF6\u011Frencinin g\xF6rev listesi bulunamad\u0131." };
+      const stepOrder = Number(payload.step_order) || 1;
+      const existingStep = memberTask.steps.find((s) => s.order === stepOrder);
+      const nextStep = {
+        order: stepOrder,
+        action: String(payload.action || existingStep?.action || "").trim().slice(0, 500),
+        research_topic: String(payload.research_topic || existingStep?.research_topic || "").trim().slice(0, 400),
+        deliverable: String(payload.deliverable || existingStep?.deliverable || "").trim().slice(0, 300),
+        duration: String(payload.duration || existingStep?.duration || "1. Hafta").trim().slice(0, 80)
+      };
+      if (existingStep) {
+        Object.assign(existingStep, nextStep);
+      } else {
+        memberTask.steps.push(nextStep);
+      }
+      team.updated_at = now;
+      return { ok: true, team, previousTeamSnapshot };
+    }
+  }
+}
+function extractJsonObject(text) {
+  const trimmed = text.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
+  try {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  } catch {
+    return null;
+  }
+}
+async function chatWithAssistant(params) {
+  const local = readLocalStrataConfig();
+  const isLocalStrata = Boolean(local && local.enabled && local.baseUrl && local.apiKey);
+  const useUnmaskedLocal = isLocalStrata && Boolean(local?.sendUnmasked);
+  const studentSummary = params.permittedStudents.slice(0, 60).map((s) => ({
+    student_id: s.id,
+    anon_id: s.filter_payload.anon_id,
+    display_name: useUnmaskedLocal ? s.private_vault.real_name : maskTurkishName(s.private_vault.real_name),
+    grade_band: s.filter_payload.grade_band,
+    track: s.filter_payload.track,
+    roles: s.filter_payload.role_preferences,
+    skills: s.filter_payload.skills.slice(0, 6),
+    weekly_hours: s.filter_payload.weekly_hours
+  }));
+  const teamSummary = params.permittedTeams.slice(0, 40).map((t) => ({
+    team_id: t.id,
+    team_name: t.team_name,
+    status: t.status,
+    score: t.shared_vision_score,
+    track: t.track,
+    grade_band: t.grade_band,
+    rationale: t.rationale.slice(0, 220),
+    members: t.member_ids.map((mid) => {
+      const stu = params.permittedStudents.find((s) => s.id === mid);
+      return {
+        student_id: mid,
+        anon_id: t.member_anon_map[mid] || stu?.filter_payload.anon_id || mid,
+        display_name: stu ? useUnmaskedLocal ? stu.private_vault.real_name : maskTurkishName(stu.private_vault.real_name) : mid,
+        role: t.roles[mid] || "\xDCye"
+      };
+    }),
+    roadmap: t.roadmap ? {
+      competition_name: t.roadmap.competition_name,
+      phases: t.roadmap.phases.map((p) => ({
+        order: p.order,
+        title: p.title,
+        duration: p.duration,
+        goal: p.goal.slice(0, 120)
+      }))
+    } : null
+  }));
+  const systemPrompt = `Sen "Tunga AI Asistan"s\u0131n \u2014 \xF6\u011Fretmenler ve okul idarecileri i\xE7in s\u0131cak, net, pratik T\xFCrk\xE7e konu\u015Fan bir proje dan\u0131\u015Fman\u0131 ve yard\u0131mc\u0131 chatbotsun.
+Normal sohbet sorular\u0131n\u0131 (pedagoji, proje fikirleri, yar\u0131\u015Fma \xF6nerileri, genel sorular) rahat\xE7a yan\u0131tla.
+
+KULLANICI: ${params.user.display_name} (${params.user.role === "admin" ? "Y\xF6netici" : "\xD6\u011Fretmen"})
+ER\u0130\u015E\u0130M \u0130ZN\u0130 OLAN \xD6\u011ERENC\u0130LER (${studentSummary.length}):
+${JSON.stringify(studentSummary)}
+
+ER\u0130\u015E\u0130M \u0130ZN\u0130 OLAN TAKIMLAR (${teamSummary.length}):
+${JSON.stringify(teamSummary)}
+
+AKT\u0130F KURALLAR: min ${params.rules.min_team_size}, max ${params.rules.max_team_size} ki\u015Fi; ayn\u0131 kademe=${params.rules.same_grade_band}; tamamlay\u0131c\u0131 rol=${params.rules.require_complementary_roles}.
+
+KES\u0130N G\xDCVENL\u0130K KURALI:
+- Ham \xF6\u011Frenci verilerini (\xF6\u011Frencinin ad\u0131, e-postas\u0131, telefonu, okulu, ekledi\u011Fi ham dosya kay\u0131tlar\u0131) DE\u011E\u0130\u015ET\u0130REMEZS\u0130N. Kullan\u0131c\u0131 ham \xF6\u011Frenci bilgisini de\u011Fi\u015Ftirmeni isterse "proposal": null d\xF6nd\xFCr ve bu verilerin g\xFCvenlik gere\u011Fi kilitli oldu\u011Funu nazik\xE7e a\xE7\u0131kla.
+- De\u011Fi\u015Fiklikleri asla kendili\u011Finden uygulam\u0131\u015F gibi konu\u015Fma; kullan\u0131c\u0131ya "A\u015Fa\u011F\u0131daki onay kutusundan kabul edebilir, reddedebilir veya revize isteyebilirsiniz." de.
+
+DESTEKLENEN "proposal.type" DE\u011EERLER\u0130:
+- "rename_team": payload { "team_name": "Yeni Ad" }
+- "set_team_status": payload { "status": "approved" | "hold" | "proposed" }
+- "add_member": payload { "student_id": "...", "role": "Yaz\u0131l\u0131m|Donan\u0131m|Tasar\u0131m|Ara\u015Ft\u0131rma|Sunum" }
+- "remove_member": payload { "student_id": "..." }
+- "change_member_role": payload { "student_id": "...", "role": "..." }
+- "update_rationale": payload { "rationale": "..." }
+- "update_competition_name": payload { "competition_name": "..." }
+- "update_roadmap_phase": payload { "phase_order": 1, "title": "...", "duration": "...", "goal": "..." }
+- "update_member_task": payload { "student_id": "...", "step_order": 1, "action": "...", "research_topic": "...", "deliverable": "...", "duration": "..." }
+
+${params.reviseContext ? `KULLANICI BU \xD6NER\u0130Y\u0130 REV\u0130ZE ETMEN\u0130 \u0130ST\u0130YOR: ${JSON.stringify(params.reviseContext)}` : ""}
+
+YANIT FORMATI (YALNIZCA GE\xC7ERL\u0130 JSON):
+{
+  "reply": "Kullan\u0131c\u0131ya g\xF6sterilecek s\u0131cak ve net T\xFCrk\xE7e yan\u0131t",
+  "proposal": null veya {
+    "type": "desteklenen_tur",
+    "summary": "Tek c\xFCmlelik net de\u011Fi\u015Fiklik \xF6zeti",
+    "team_id": "tak\u0131m id",
+    "team_name": "tak\u0131m ad\u0131",
+    "field_label": "De\u011Fi\u015Fecek alan (\xF6r. Tak\u0131m \xDCyesi, Rol, Yol Haritas\u0131)",
+    "before_value": "\xD6nceki k\u0131sa de\u011Fer",
+    "after_value": "Yeni k\u0131sa de\u011Fer",
+    "rationale": "K\u0131sa gerek\xE7e",
+    "payload": { ... }
+  }
+}`;
+  const safeHistory = params.history.slice(-8).map((m) => `${m.role === "user" ? "Kullan\u0131c\u0131" : "Asistan"}: ${m.content.slice(0, 600)}`).join("\n");
+  const userContent = `${safeHistory ? `\xD6NCEK\u0130 KONU\u015EMA:
+${safeHistory}
+
+` : ""}KULLANICI MESAJI:
+${useUnmaskedLocal ? params.message : scrubPII(params.message).cleaned}`;
+  let rawText = "";
+  let provider = "Yerel Yan\u0131t";
+  if (isLocalStrata && local) {
+    const baseUrl = validateStrataBaseUrl(local.baseUrl);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12e4);
+    try {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${local.apiKey}`
+        },
+        body: JSON.stringify({
+          model: local.model || "default",
+          temperature: 0.35,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent }
+          ]
+        }),
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        throw new Error(`Strata HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      rawText = data?.choices?.[0]?.message?.content?.trim() || "";
+      provider = `Strata (${local.model || "yerel"})`;
+    } finally {
+      clearTimeout(timeout);
+    }
+  } else if (process.env.GEMINI_API_KEY?.trim()) {
+    const ai = new GoogleGenAI2({
+      apiKey: process.env.GEMINI_API_KEY.trim(),
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction: systemPrompt,
+      input: userContent,
+      store: false,
+      generation_config: { thinking_level: "low" }
+    });
+    rawText = interaction.output_text?.trim() || "";
+    provider = "Gemini (\xD6nizleme)";
+  } else {
+    throw new Error("Aktif yapay zeka ba\u011Flant\u0131s\u0131 bulunamad\u0131. Y\xF6netici panelinden ba\u011Flant\u0131y\u0131 kontrol edin.");
+  }
+  const parsed = extractJsonObject(rawText);
+  if (!parsed) {
+    return {
+      reply: rawText || "Yan\u0131t al\u0131namad\u0131, l\xFCtfen sorunuzu tekrar yazar m\u0131s\u0131n\u0131z?",
+      proposal: null,
+      provider
+    };
+  }
+  const reply = String(parsed.reply || "").trim() || rawText;
+  let proposal = null;
+  if (parsed.proposal && typeof parsed.proposal === "object") {
+    const p = parsed.proposal;
+    const type = String(p.type || "");
+    const teamId = String(p.team_id || "").trim();
+    const targetTeam = params.permittedTeams.find((t) => t.id === teamId);
+    if (ALLOWED_PROPOSAL_TYPES.has(type) && targetTeam) {
+      proposal = {
+        id: `prop_${crypto3.randomBytes(4).toString("hex")}`,
+        type,
+        summary: String(p.summary || "Tak\u0131m g\xFCncellemesi \xF6nerisi").slice(0, 220),
+        team_id: targetTeam.id,
+        team_name: String(p.team_name || targetTeam.team_name).slice(0, 120),
+        field_label: String(p.field_label || "Tak\u0131m Bilgisi").slice(0, 80),
+        before_value: String(p.before_value || "-").slice(0, 200),
+        after_value: String(p.after_value || "-").slice(0, 240),
+        rationale: String(p.rationale || "").slice(0, 300),
+        payload: p.payload && typeof p.payload === "object" ? p.payload : {}
+      };
+    }
+  }
+  return { reply, proposal, provider };
+}
+
+// server/documentParser.ts
+import path2 from "node:path";
+import mammoth from "mammoth";
+import { PDFParse } from "pdf-parse";
+var ALLOWED_DOC_EXTS = /* @__PURE__ */ new Set([".pdf", ".docx", ".txt", ".md"]);
+async function extractTextFromDocument(buffer, originalName) {
+  const safeName = path2.basename(originalName || "belge.txt");
+  const ext = path2.extname(safeName).toLowerCase();
+  if (!ALLOWED_DOC_EXTS.has(ext)) {
+    throw new Error("Desteklenmeyen dosya t\xFCr\xFC. Sadece PDF, DOCX, TXT veya MD y\xFCkleyebilirsiniz.");
+  }
+  if (ext === ".txt" || ext === ".md") {
+    const text = buffer.toString("utf8").replace(/^\uFEFF/, "").trim();
+    if (!text) throw new Error("Y\xFCklenen metin dosyas\u0131 bo\u015F.");
+    return { text, fileName: safeName, ext };
+  }
+  if (ext === ".docx") {
+    const result = await mammoth.extractRawText({ buffer });
+    const text = (result.value || "").trim();
+    if (!text) throw new Error("DOCX dosyas\u0131ndan okunabilir metin \xE7\u0131kar\u0131lamad\u0131.");
+    return { text, fileName: safeName, ext };
+  }
+  if (ext === ".pdf") {
+    const parser = new PDFParse({ data: buffer });
+    try {
+      const result = await parser.getText();
+      const text = (result.text || "").trim();
+      if (!text) {
+        throw new Error("PDF taranm\u0131\u015F g\xF6rsel olabilir; okunabilir metin bulunamad\u0131. Metni yap\u0131\u015Ft\u0131rarak ekleyebilirsiniz.");
+      }
+      return { text, fileName: safeName, ext };
+    } finally {
+      await parser.destroy().catch(() => {
+      });
+    }
+  }
+  throw new Error("Dosya okunamad\u0131.");
+}
+
 // server/matchingLogic.ts
 function buildMatchingBatches(students, rules) {
   const maxBatch = Math.max(4, Math.min(25, Math.floor(rules.batch_size || 18)));
@@ -1569,7 +2072,7 @@ function buildUtf8BomCsv(headers, rows) {
 }
 
 // server/matchingQueue.ts
-import crypto2 from "node:crypto";
+import crypto4 from "node:crypto";
 var queue = [];
 var activeJobId = null;
 var processing = false;
@@ -1716,7 +2219,7 @@ function enqueueMatchingJob() {
     );
   }
   const batches = buildMatchingBatches(store.students, store.rules);
-  const jobId = `job_${crypto2.randomBytes(4).toString("hex")}`;
+  const jobId = `job_${crypto4.randomBytes(4).toString("hex")}`;
   const job = {
     id: jobId,
     status: "queued",
@@ -1856,7 +2359,7 @@ async function runSingleJob(jobId) {
         if (realMemberIds.length < store.rules.min_team_size) continue;
         const firstStudent = store.students.find((s) => s.id === realMemberIds[0]);
         newTeams.push({
-          id: `team_${crypto2.randomBytes(4).toString("hex")}`,
+          id: `team_${crypto4.randomBytes(4).toString("hex")}`,
           job_id: jobId,
           team_name: t.team_name,
           track: firstStudent?.filter_payload.track || "Teknofest",
@@ -1916,9 +2419,450 @@ async function runSingleJob(jobId) {
   }
 }
 
+// server/roadmapEngine.ts
+import { GoogleGenAI as GoogleGenAI3 } from "@google/genai";
+function sanitizeCompetitionQuery(competitionName, category) {
+  const scrubbedName = scrubPII(String(competitionName || "")).cleaned.replace(/\[(?:EPOSTA|TEL|NO|HESAP|LINK|İSİM|KURUM)\]/g, "").replace(/\b\d{5,}\b/g, "").replace(/[^\p{L}\p{N}\s\-+./()&]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  const scrubbedCat = scrubPII(String(category || "")).cleaned.replace(/\[(?:EPOSTA|TEL|NO|HESAP|LINK|İSİM|KURUM)\]/g, "").replace(/\b\d{5,}\b/g, "").replace(/[^\p{L}\p{N}\s\-+./()&]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  const cleanName = scrubbedName || "Teknofest";
+  const cleanCategory = scrubbedCat || "Proje Yar\u0131\u015Fmas\u0131";
+  const query = `${cleanName} ${cleanCategory} resmi rapor \u015Fablonu de\u011Ferlendirme kriterleri \u015Fartname format`;
+  return { query, cleanName, cleanCategory };
+}
+function isSafeHttpUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+function extractJsonObject2(text) {
+  const trimmed = text.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    throw new Error("Model ge\xE7erli JSON format\u0131nda yol haritas\u0131 d\xF6nd\xFCrmedi.");
+  }
+  return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+}
+async function lookupCompetitionFormatFromWeb(cleanName, cleanCategory) {
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!geminiKey) {
+    return {
+      notes: "",
+      sources: [],
+      webGrounded: false
+    };
+  }
+  try {
+    const ai = new GoogleGenAI3({
+      apiKey: geminiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: `A\u015Fa\u011F\u0131daki yar\u0131\u015Fma veya konferans\u0131n g\xFCncel resmi ba\u015Fvuru / \xF6n de\u011Ferlendirme raporu format\u0131n\u0131 web \xFCzerinden ara\u015Ft\u0131r ve T\xFCrk\xE7e \xF6zetle.
+Yar\u0131\u015Fma/Konferans: ${cleanName}
+Kategori/Alan: ${cleanCategory}
+
+L\xFCtfen \u015Funlar\u0131 net maddeler halinde \xF6zetle:
+1. Rapor veya bildiri t\xFCr\xFC (\xF6r. \xD6TR, \xD6AP, Abstract, Paper, Proposal) ve sayfa/kelime s\u0131n\u0131rlar\u0131
+2. Zorunlu b\xF6l\xFCm ba\u015Fl\u0131klar\u0131
+3. De\u011Ferlendirme kriterleri ve puan a\u011F\u0131rl\u0131klar\u0131 (varsa)
+4. Diskalifiye veya s\u0131k yap\u0131lan kritik hata kurallar\u0131`,
+      tools: [{ type: "google_search" }],
+      store: false
+    });
+    const sources = [];
+    const seenUrls = /* @__PURE__ */ new Set();
+    const rawAny = interaction;
+    const collectSource = (title, url) => {
+      if (!url || !isSafeHttpUrl(url) || seenUrls.has(url)) return;
+      seenUrls.add(url);
+      sources.push({
+        title: (title || url).slice(0, 120),
+        url
+      });
+    };
+    for (const out of rawAny.outputs || []) {
+      for (const ann of out.annotations || []) {
+        if (ann.url) collectSource(ann.title, ann.url);
+      }
+      for (const chunk of out.grounding_chunks || []) {
+        if (chunk.web?.uri) collectSource(chunk.web.title, chunk.web.uri);
+      }
+    }
+    for (const chunk of rawAny.grounding_metadata?.grounding_chunks || []) {
+      if (chunk.web?.uri) collectSource(chunk.web.title, chunk.web.uri);
+    }
+    const notes = String(rawAny.output_text || "").trim();
+    return {
+      notes: notes.slice(0, 4500),
+      sources: sources.slice(0, 8),
+      webGrounded: notes.length > 40
+    };
+  } catch (err) {
+    console.warn("[Tunga AI] Web format ara\u015Ft\u0131rmas\u0131 atland\u0131:", err instanceof Error ? err.message : err);
+    return {
+      notes: "",
+      sources: [],
+      webGrounded: false
+    };
+  }
+}
+function buildFallbackRoadmap(params) {
+  const { team, members, cleanName, cleanCategory, webNotes, sources, webGrounded, providerUsed } = params;
+  const isTubitak = /tübitak|tubitak|2204/i.test(cleanName);
+  const isTeknofest = /teknofest/i.test(cleanName);
+  const criteria = isTubitak ? [
+    { criterion: "Problem / Ara\u015Ft\u0131rma Sorusu", weight: "%20", tip: "\xD6zg\xFCn ve \xF6l\xE7\xFClebilir bir ara\u015Ft\u0131rma sorusu yaz\u0131n." },
+    { criterion: "Y\xF6ntem", weight: "%20", tip: "Veri toplama ve deney ad\u0131mlar\u0131n\u0131 tekrarlanabilir anlat\u0131n." },
+    { criterion: "Yarat\u0131c\u0131l\u0131k & Etki", weight: "%30", tip: "Toplumsal/teknik katk\u0131y\u0131 somut verilerle g\xF6sterin." },
+    { criterion: "Sonu\xE7lar & Tart\u0131\u015Fma", weight: "%30", tip: "Bulgular\u0131 literat\xFCrle kar\u015F\u0131la\u015Ft\u0131r\u0131n." }
+  ] : isTeknofest ? [
+    { criterion: "\xD6zg\xFCnl\xFCk ve Problem Tan\u0131m\u0131", weight: "%20", tip: "Mevcut \xE7\xF6z\xFCmlerden fark\u0131n\u0131z\u0131 net belirtin." },
+    { criterion: "M\xFChendislik Tasar\u0131m\u0131 & Alt Sistemler", weight: "%35", tip: "Blok diyagram, donan\u0131m ve yaz\u0131l\u0131m mimarisi ekleyin." },
+    { criterion: "Analizler, Test ve B Plan\u0131", weight: "%25", tip: "Risk tablosu ve do\u011Frulama metriklerini tan\u0131mlay\u0131n." },
+    { criterion: "Tak\u0131m Y\xF6netimi & \u0130\u015F-Zaman Plan\u0131", weight: "%20", tip: "Gantt \xE7izelgesi ve b\xFCt\xE7e tablosu olu\u015Fturun." }
+  ] : [
+    { criterion: "Problem ve Hedef Netli\u011Fi", weight: "%25", tip: "\xC7\xF6z\xFClen sorunu veriyle tan\u0131mlay\u0131n." },
+    { criterion: "Y\xF6ntem ve Uygulanabilirlik", weight: "%30", tip: "Zaman plan\u0131 ve teknik mimariyi detayland\u0131r\u0131n." },
+    { criterion: "\xD6zg\xFCnl\xFCk ve Etki", weight: "%25", tip: "Benzer \xE7al\u0131\u015Fmalardan ayr\u0131\u015Fan y\xF6n\xFC vurgulay\u0131n." },
+    { criterion: "Sunum ve Rapor Kalitesi", weight: "%20", tip: "\u015Eablona ve sayfa/kelime s\u0131n\u0131rlar\u0131na uyun." }
+  ];
+  const memberTasks = members.map((m, idx) => ({
+    student_id: m.student_id,
+    anon_id: m.anon_id,
+    display_name: m.display_name,
+    role: m.role,
+    steps: [
+      {
+        order: 1,
+        action: `${cleanName} kapsam\u0131nda ${m.role.toLocaleLowerCase("tr-TR")} sorumlulu\u011Funda mevcut \xF6rnekleri ve rakip \xE7\xF6z\xFCmleri tarama`,
+        research_topic: `${cleanCategory} alan\u0131nda son 3 y\u0131l\u0131n en iyi ${m.role.toLocaleLowerCase("tr-TR")} yakla\u015F\u0131mlar\u0131`,
+        deliverable: "K\u0131sa literat\xFCr/kar\u015F\u0131la\u015Ft\u0131rma notu (1 sayfa)",
+        duration: "1. Hafta"
+      },
+      {
+        order: 2,
+        action: `Tak\u0131m mimarisinin ${m.role.toLocaleLowerCase("tr-TR")} b\xF6l\xFCm\xFCn\xFC tasarlama ve di\u011Fer \xFCyelerle aray\xFCz noktalar\u0131n\u0131 e\u015Fitleme`,
+        research_topic: `Uygulanabilir ara\xE7, sens\xF6r, k\xFCt\xFCphane veya veri kayna\u011F\u0131 se\xE7imi`,
+        deliverable: "G\xF6rev tasar\u0131m tasla\u011F\u0131 ve malzeme/ara\xE7 listesi",
+        duration: "2\u20133. Hafta"
+      },
+      {
+        order: 3,
+        action: idx === 0 ? "Prototip birle\u015Ftirme, \xF6n de\u011Ferlendirme rapor tasla\u011F\u0131 ve kaynak\xE7a kontrol\xFC" : `${m.role} \xE7\u0131kt\u0131lar\u0131n\u0131n test edilmesi ve \xF6n de\u011Ferlendirme \u015Fablonuna i\u015Flenmesi`,
+        research_topic: "Do\u011Frulama metrikleri, risk azaltma ve B plan\u0131 senaryolar\u0131",
+        deliverable: "Test kan\u0131tlar\u0131 ve rapora eklenmeye haz\u0131r b\xF6l\xFCm metni",
+        duration: "4\u20135. Hafta"
+      }
+    ]
+  }));
+  return {
+    competition_name: cleanName,
+    category: cleanCategory,
+    summary: webNotes.slice(0, 420) || `${team.team_name} tak\u0131m\u0131 i\xE7in ${cleanName} (${cleanCategory}) s\xFCrecine uyumlu a\u015Famal\u0131 yol haritas\u0131 ve \xF6n de\u011Ferlendirme \u015Fablonu.`,
+    generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+    provider_used: providerUsed,
+    web_grounded: webGrounded,
+    web_sources: sources,
+    format_overview: {
+      document_type: isTubitak ? "\xD6n Ara\u015Ft\u0131rma / Proje Raporu (2\u201320 sayfa)" : isTeknofest ? "\xD6n Tasar\u0131m Raporu (\xD6TR)" : `${cleanName} \xD6n De\u011Ferlendirme / Ba\u015Fvuru Raporu`,
+      key_rules: [
+        "T\xFCm b\xF6l\xFCmlerde g\xFCncel \u015Fartnamedeki ba\u015Fl\u0131k s\u0131ras\u0131 ve yaz\u0131 tipi korunmal\u0131d\u0131r.",
+        "Tak\u0131m i\xE7i i\u015F-zaman \xE7izelgesi her \xFCyenin sorumlulu\u011Funu a\xE7\u0131k\xE7a g\xF6stermelidir.",
+        "Kullan\u0131lan t\xFCm kaynaklar standart at\u0131f d\xFCzeninde listelenmelidir."
+      ],
+      disqualification_warnings: [
+        "\u015Eartname izin vermiyorsa okul/kurum veya ki\u015Fisel marka bilgilerini rapor g\xF6vdesine yazmay\u0131n.",
+        "Eksik etik izin, intihal veya son ba\u015Fvuru saatini ka\xE7\u0131rma do\u011Frudan elenme sebebidir."
+      ],
+      evaluation_criteria: criteria
+    },
+    phases: [
+      {
+        order: 1,
+        title: "Ke\u015Fif ve Literat\xFCr Taramas\u0131",
+        duration: "1. Hafta",
+        goal: "Problem tan\u0131m\u0131n\u0131 netle\u015Ftirmek ve \u015Fartname gereksinimlerini payla\u015Fmak.",
+        deliverables: ["Problem c\xFCmlesi", "Kaynak tarama tablosu", "Hedef kullan\u0131c\u0131 profili"]
+      },
+      {
+        order: 2,
+        title: "Tasar\u0131m ve Planlama",
+        duration: "2\u20133. Hafta",
+        goal: "\xC7\xF6z\xFCm mimarisini, i\u015F b\xF6l\xFCm\xFC tablosunu ve risk plan\u0131n\u0131 kesinle\u015Ftirmek.",
+        deliverables: ["Sistem blok diyagram\u0131", "Rol ve zaman \xE7izelgesi", "B\xFCt\xE7e / malzeme listesi"]
+      },
+      {
+        order: 3,
+        title: "\u0130lk Prototip ve Veri Toplama",
+        duration: "4\u20135. Hafta",
+        goal: "Temel i\u015Flevi g\xF6steren bir \xE7\u0131kt\u0131 \xFCretip ilk \xF6l\xE7\xFCmleri kaydetmek.",
+        deliverables: ["\xC7al\u0131\u015Fan ilk demo", "Test ve g\xF6zlem tablosu", "\u0130yile\u015Ftirme notlar\u0131"]
+      },
+      {
+        order: 4,
+        title: "\xD6n De\u011Ferlendirme Raporu ve Kontrol",
+        duration: "6. Hafta",
+        goal: "\u015Eablona uygun raporu tamamlamak ve de\u011Ferlendirme kriterleriyle \xE7apraz kontrol yapmak.",
+        deliverables: ["Nihai rapor PDF", "Kaynak\xE7a ve ekler", "Dan\u0131\u015Fman onay kontrol\xFC"]
+      }
+    ],
+    member_tasks: memberTasks,
+    pre_evaluation_template: [
+      {
+        section: "1. Proje Ba\u015Fl\u0131\u011F\u0131 ve \xD6zet",
+        limit_note: "K\u0131sa ve net (150\u2013250 kelime \xF6nerilir)",
+        guidance: "Sorunu, y\xF6ntemi, yenilik\xE7i y\xF6n\xFC ve beklenen etkiyi tek paragrafta \xF6zetleyin.",
+        starter_text: `${team.team_name} projesi, [hedef kitle] i\xE7in [temel problem] sorununa [y\xF6ntem] ile yenilik\xE7i bir \xE7\xF6z\xFCm sunmaktad\u0131r.`,
+        checklist: ["Hedef kitle net mi?", "Somut ama\xE7 ve \xF6l\xE7\xFClebilir sonu\xE7 var m\u0131?", "Anahtar kelimeler eklendi mi?"]
+      },
+      {
+        section: "2. Problem Tan\u0131m\u0131 ve Ama\xE7",
+        limit_note: "0.5\u20131 sayfa",
+        guidance: "G\xF6zlem, veri veya g\xFCvenilir kaynaklara dayanarak problemin \xF6nemini a\xE7\u0131klay\u0131n.",
+        starter_text: "Mevcut yakla\u015F\u0131mlarda kar\u015F\u0131la\u015F\u0131lan ba\u015Fl\u0131ca k\u0131s\u0131tlar \u015Funlard\u0131r: ... Projemizin temel amac\u0131: ...",
+        checklist: ["Benzer \xE7al\u0131\u015Fmalar incelendi mi?", "Kaynak atf\u0131 yap\u0131ld\u0131 m\u0131?"]
+      },
+      {
+        section: "3. Y\xF6ntem / Sistem Tasar\u0131m\u0131",
+        limit_note: "1\u20133 sayfa",
+        guidance: "Alt sistemleri, i\u015F ak\u0131\u015F\u0131n\u0131, g\xF6rev payla\u015F\u0131m\u0131n\u0131 ve do\u011Frulama y\xF6ntemini ad\u0131m ad\u0131m yaz\u0131n.",
+        starter_text: "\xC7\xF6z\xFCm\xFCm\xFCz [mod\xFCl 1], [mod\xFCl 2] ve [mod\xFCl 3] bile\u015Fenlerinden olu\u015Fmaktad\u0131r.",
+        checklist: ["Blok diyagram / ak\u0131\u015F \u015Femas\u0131 eklendi mi?", "Her \xFCyenin g\xF6revi belli mi?"]
+      },
+      {
+        section: "4. \u0130\u015F-Zaman Plan\u0131, Riskler ve Kaynak\xE7a",
+        limit_note: "1 sayfa",
+        guidance: "Haftal\u0131k ilerleme tablosu, olas\u0131 aksakl\u0131klara kar\u015F\u0131 B plan\u0131 ve kaynaklar\u0131 ekleyin.",
+        starter_text: "Risk: [olas\u0131 teknik sorun] \u2192 Etki: [orta/y\xFCksek] \u2192 B Plan\u0131: [alternatif \xE7\xF6z\xFCm]",
+        checklist: ["Gantt / takvim eklendi mi?", "En az 3 risk ve B plan\u0131 yaz\u0131ld\u0131 m\u0131?", "Kaynak\xE7a bi\xE7imi tutarl\u0131 m\u0131?"]
+      }
+    ]
+  };
+}
+async function generateTeamRoadmap(params) {
+  const { query, cleanName, cleanCategory } = sanitizeCompetitionQuery(
+    params.competitionName,
+    params.category
+  );
+  const webResult = await lookupCompetitionFormatFromWeb(cleanName, cleanCategory);
+  const memberList = params.team.member_ids.map((id) => {
+    const s = params.studentsById.get(id);
+    if (!s) return null;
+    const role = params.team.roles[id] || s.filter_payload.role_preferences[0] || "\xDCye";
+    return {
+      student_id: id,
+      anon_id: params.team.member_anon_map[id] || s.filter_payload.anon_id,
+      display_name: maskTurkishName(s.private_vault.real_name),
+      role,
+      skills: s.filter_payload.skills.slice(0, 8),
+      weekly_hours: s.filter_payload.weekly_hours,
+      idea_summary: scrubPII(s.vector_text_fields.project_idea || "", {
+        realName: s.private_vault.real_name,
+        institutionName: s.private_vault.institution_name
+      }).cleaned.slice(0, 260)
+    };
+  }).filter((x) => x !== null);
+  const safeNotes = scrubPII(String(params.customNotes || "")).cleaned.slice(0, 600);
+  const prompt = `Sen deneyimli bir proje dan\u0131\u015Fman \xF6\u011Fretmenisin. Onaylanm\u0131\u015F bir \xF6\u011Frenci tak\u0131m\u0131 i\xE7in **${cleanName} (${cleanCategory})** yar\u0131\u015Fmas\u0131/konferans\u0131na \xF6zel detayl\u0131, uygulanabilir ve \xF6\u011Fretmen/\xF6\u011Frenci dostu bir **yol haritas\u0131**, **her \xF6\u011Frencinin s\u0131ras\u0131yla ne yapaca\u011F\u0131 ve ne ara\u015Ft\u0131raca\u011F\u0131** listesi ve **format\u0131na uygun \xF6n de\u011Ferlendirme \u015Fablonu** haz\u0131rla.
+
+TAKIM (ANON\u0130M):
+- Tak\u0131m Ad\u0131: ${params.team.team_name}
+- Kademe: ${params.team.grade_band}
+- Uyum Puan\u0131: %${params.team.shared_vision_score}
+- E\u015Fle\u015Ftirme Gerek\xE7esi: ${scrubPII(params.team.rationale).cleaned.slice(0, 500)}
+- \xDCyeler: ${JSON.stringify(memberList, null, 2)}
+${safeNotes ? `- \xD6\u011Fretmen Ek Notu: ${safeNotes}` : ""}
+
+WEB'DEN ALINAN G\xDCNCEL FORMAT \xD6ZET\u0130 (Sorgu: "${query}"):
+${webResult.notes || "Web \xF6zeti al\u0131namad\u0131; bilinen resmi standartlara g\xF6re haz\u0131rla."}
+
+KURALLAR:
+1. \xC7\u0131kt\u0131 YALNIZCA ge\xE7erli JSON olmal\u0131.
+2. T\xFCm metinler sade, anla\u015F\u0131l\u0131r ve motive edici T\xFCrk\xE7e olmal\u0131.
+3. "member_tasks" dizisinde TAKIMDAK\u0130 HER \xDCYE i\xE7in kendi "anon_id" ve "role" de\u011Feriyle s\u0131ras\u0131yla (1, 2, 3...) ne yapaca\u011F\u0131, hangi konuyu ara\u015Ft\u0131raca\u011F\u0131 ve ne teslim edece\u011Fi yaz\u0131lmal\u0131.
+4. "pre_evaluation_template" yar\u0131\u015Fman\u0131n/konferans\u0131n ger\xE7ek rapor veya ba\u015Fvuru \u015Fablonu b\xF6l\xFCmlerini i\xE7ermeli.
+
+Beklenen JSON yap\u0131s\u0131:
+{
+  "summary": "string",
+  "format_overview": {
+    "document_type": "string",
+    "key_rules": ["string"],
+    "disqualification_warnings": ["string"],
+    "evaluation_criteria": [{ "criterion": "string", "weight": "string", "tip": "string" }]
+  },
+  "phases": [{ "order": 1, "title": "string", "duration": "string", "goal": "string", "deliverables": ["string"] }],
+  "member_tasks": [{
+    "anon_id": "CAND_XXXX",
+    "role": "string",
+    "steps": [{ "order": 1, "action": "string", "research_topic": "string", "deliverable": "string", "duration": "string" }]
+  }],
+  "pre_evaluation_template": [{
+    "section": "string",
+    "limit_note": "string",
+    "guidance": "string",
+    "starter_text": "string",
+    "checklist": ["string"]
+  }]
+}`;
+  const local = readLocalStrataConfig();
+  let rawText = "";
+  let providerUsed = "template";
+  try {
+    if (local && local.enabled && local.baseUrl && local.apiKey) {
+      const baseUrl = validateStrataBaseUrl(local.baseUrl);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 18e4);
+      try {
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${local.apiKey}`
+          },
+          body: JSON.stringify({
+            model: local.model || "default",
+            temperature: 0.3,
+            messages: [
+              {
+                role: "system",
+                content: "Sen T\xFCrk\xE7e yan\u0131t veren uzman bir yar\u0131\u015Fma ve proje dan\u0131\u015Fman\u0131s\u0131n. Yaln\u0131zca ge\xE7erli JSON \xFCret."
+              },
+              { role: "user", content: prompt }
+            ]
+          }),
+          signal: controller.signal
+        });
+        if (!res.ok) throw new Error(`Strata HTTP ${res.status}`);
+        const data = await res.json();
+        rawText = data?.choices?.[0]?.message?.content?.trim() || "";
+        providerUsed = `Strata (${local.model || "yerel"})`;
+      } finally {
+        clearTimeout(timeout);
+      }
+    } else if (process.env.GEMINI_API_KEY?.trim()) {
+      const ai = new GoogleGenAI3({
+        apiKey: process.env.GEMINI_API_KEY.trim(),
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const interaction = await ai.interactions.create({
+        model: "gemini-helium",
+        system_instruction: "Sen T\xFCrk\xE7e yan\u0131t veren uzman bir yar\u0131\u015Fma ve proje dan\u0131\u015Fman\u0131s\u0131n. Yaln\u0131zca istenen JSON yap\u0131s\u0131n\u0131 \xFCret.",
+        input: prompt,
+        store: false,
+        generation_config: { thinking_level: "low" }
+      });
+      rawText = interaction.output_text?.trim() || "";
+      providerUsed = "Gemini (\xD6nizleme)";
+    }
+  } catch (err) {
+    console.warn("[Tunga AI] Yol haritas\u0131 LLM \xE7a\u011Fr\u0131s\u0131 yedek \u015Fablona d\xFC\u015Ft\xFC:", err instanceof Error ? err.message : err);
+  }
+  const fallback = buildFallbackRoadmap({
+    team: params.team,
+    members: memberList.map((m) => ({
+      student_id: m.student_id,
+      anon_id: m.anon_id,
+      display_name: m.display_name,
+      role: m.role
+    })),
+    cleanName,
+    cleanCategory,
+    webNotes: webResult.notes,
+    sources: webResult.sources,
+    webGrounded: webResult.webGrounded,
+    providerUsed
+  });
+  if (!rawText) return fallback;
+  try {
+    const parsed = extractJsonObject2(rawText);
+    const memberByAnon = new Map(memberList.map((m) => [m.anon_id, m]));
+    const rawTasks = Array.isArray(parsed.member_tasks) ? parsed.member_tasks : [];
+    const normalizedTasks = memberList.map((m) => {
+      const found = rawTasks.find((t) => {
+        const obj = t;
+        return obj?.anon_id === m.anon_id;
+      });
+      const fallbackForMember = fallback.member_tasks.find((f) => f.student_id === m.student_id);
+      if (!found || !Array.isArray(found.steps) || found.steps.length === 0) {
+        return fallbackForMember;
+      }
+      return {
+        student_id: m.student_id,
+        anon_id: m.anon_id,
+        display_name: memberByAnon.get(m.anon_id)?.display_name || m.display_name,
+        role: String(found.role || m.role).slice(0, 80),
+        steps: found.steps.slice(0, 8).map((step, i) => ({
+          order: Number(step.order) || i + 1,
+          action: String(step.action || "").trim() || "G\xF6rev ad\u0131m\u0131",
+          research_topic: String(step.research_topic || "").trim() || "\u0130lgili alan ara\u015Ft\u0131rmas\u0131",
+          deliverable: String(step.deliverable || "").trim() || "K\u0131sa ilerleme raporu",
+          duration: String(step.duration || "").trim() || `${i + 1}. Hafta`
+        }))
+      };
+    });
+    const fo = parsed.format_overview || {};
+    const rawCriteria = Array.isArray(fo.evaluation_criteria) ? fo.evaluation_criteria : [];
+    const rawPhases = Array.isArray(parsed.phases) ? parsed.phases : [];
+    const rawTemplate = Array.isArray(parsed.pre_evaluation_template) ? parsed.pre_evaluation_template : [];
+    return {
+      competition_name: cleanName,
+      category: cleanCategory,
+      summary: String(parsed.summary || fallback.summary).slice(0, 1200),
+      generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+      provider_used: providerUsed,
+      web_grounded: webResult.webGrounded,
+      web_sources: webResult.sources,
+      format_overview: {
+        document_type: String(fo.document_type || fallback.format_overview.document_type),
+        key_rules: Array.isArray(fo.key_rules) && fo.key_rules.length > 0 ? fo.key_rules.map((x) => String(x)).slice(0, 10) : fallback.format_overview.key_rules,
+        disqualification_warnings: Array.isArray(fo.disqualification_warnings) && fo.disqualification_warnings.length > 0 ? fo.disqualification_warnings.map((x) => String(x)).slice(0, 8) : fallback.format_overview.disqualification_warnings,
+        evaluation_criteria: rawCriteria.length > 0 ? rawCriteria.slice(0, 8).map((c) => {
+          const obj = c;
+          return {
+            criterion: String(obj.criterion || "Kriter"),
+            weight: String(obj.weight || "-"),
+            tip: String(obj.tip || "")
+          };
+        }) : fallback.format_overview.evaluation_criteria
+      },
+      phases: rawPhases.length > 0 ? rawPhases.slice(0, 10).map((p, i) => {
+        const obj = p;
+        return {
+          order: Number(obj.order) || i + 1,
+          title: String(obj.title || `A\u015Fama ${i + 1}`),
+          duration: String(obj.duration || `${i + 1}. Hafta`),
+          goal: String(obj.goal || ""),
+          deliverables: Array.isArray(obj.deliverables) ? obj.deliverables.map((d) => String(d)).slice(0, 8) : []
+        };
+      }) : fallback.phases,
+      member_tasks: normalizedTasks,
+      pre_evaluation_template: rawTemplate.length > 0 ? rawTemplate.slice(0, 10).map((s) => {
+        const obj = s;
+        return {
+          section: String(obj.section || "B\xF6l\xFCm"),
+          limit_note: String(obj.limit_note || ""),
+          guidance: String(obj.guidance || ""),
+          starter_text: String(obj.starter_text || ""),
+          checklist: Array.isArray(obj.checklist) ? obj.checklist.map((c) => String(c)).slice(0, 8) : []
+        };
+      }) : fallback.pre_evaluation_template
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 // server/updater.ts
 import { execFile } from "node:child_process";
-import crypto3 from "node:crypto";
+import crypto5 from "node:crypto";
 import fs2 from "node:fs";
 import path3 from "node:path";
 import { promisify } from "node:util";
@@ -1961,7 +2905,7 @@ function didDependenciesChange(changedFiles) {
 function computePackageJsonHash() {
   const pkgPath = path3.join(PROJECT_ROOT2, "package.json");
   const lockPath = path3.join(PROJECT_ROOT2, "package-lock.json");
-  const h = crypto3.createHash("sha256");
+  const h = crypto5.createHash("sha256");
   if (fs2.existsSync(pkgPath)) {
     h.update(fs2.readFileSync(pkgPath));
   }
@@ -2252,6 +3196,85 @@ var upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
 });
+var undoEntries = /* @__PURE__ */ new Map();
+var ADMIN_ENV_ID = "staff_admin_env";
+function getEnvAdminConfig() {
+  const password = process.env.ADMIN_PASSWORD?.trim();
+  if (!password) return null;
+  const username = process.env.ADMIN_USERNAME?.trim() || "Admin";
+  return { username, password };
+}
+function resolveUserFromId(userId) {
+  const store = getStore();
+  const onlineIds = getActiveOnlineUserIds();
+  const envAdmin = getEnvAdminConfig();
+  if (userId === ADMIN_ENV_ID && envAdmin) {
+    return {
+      id: ADMIN_ENV_ID,
+      username: envAdmin.username,
+      display_name: envAdmin.username,
+      role: "admin",
+      allowed_file_ids: [],
+      allow_all_files: true,
+      created_at: (/* @__PURE__ */ new Date()).toISOString(),
+      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+      last_seen_at: (/* @__PURE__ */ new Date()).toISOString(),
+      is_online: true
+    };
+  }
+  const found = store.staff.find((s) => s.id === userId);
+  if (found) return toPublicStaffUser(found, onlineIds);
+  if (userId === "staff_admin_claimed" && store.admin_username) {
+    return {
+      id: "staff_admin_claimed",
+      username: store.admin_username,
+      display_name: store.admin_username,
+      role: "admin",
+      allowed_file_ids: [],
+      allow_all_files: true,
+      created_at: (/* @__PURE__ */ new Date()).toISOString(),
+      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+      last_seen_at: (/* @__PURE__ */ new Date()).toISOString(),
+      is_online: true
+    };
+  }
+  return null;
+}
+function extractBearerToken(req) {
+  const authHeader = String(req.headers.authorization || "").trim();
+  if (!authHeader.toLowerCase().startsWith("bearer ")) return void 0;
+  return authHeader.slice(7).trim() || void 0;
+}
+function requireAuth(req, res, next) {
+  const token = extractBearerToken(req);
+  const session = touchSession(token || "");
+  if (!session) {
+    return res.status(401).json({ error: "Oturum s\xFCreniz doldu. L\xFCtfen tekrar giri\u015F yap\u0131n." });
+  }
+  const user = resolveUserFromId(session.userId);
+  if (!user) {
+    deleteSession(token);
+    return res.status(401).json({ error: "Hesab\u0131n\u0131z aktif de\u011Fil. Y\xF6netici ile ileti\u015Fime ge\xE7in." });
+  }
+  const store = getStore();
+  const staffAcc = store.staff.find((s) => s.id === user.id);
+  if (staffAcc) {
+    staffAcc.last_seen_at = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  req.staffUser = user;
+  req.sessionToken = token;
+  next();
+}
+function requireAdmin(req, res, next) {
+  requireAuth(req, res, () => {
+    if (req.staffUser?.role !== "admin") {
+      return res.status(403).json({
+        error: "Bu i\u015Flem yaln\u0131zca y\xF6netici (Admin) hesab\u0131 taraf\u0131ndan yap\u0131labilir."
+      });
+    }
+    next();
+  });
+}
 function isLoopbackRequest(req) {
   const remote = req.socket.remoteAddress || "";
   const forwarded = req.headers["x-forwarded-for"];
@@ -2302,27 +3325,31 @@ function formatStudentForClient(student) {
     masked_name: maskTurkishName(student.private_vault.real_name)
   };
 }
-function buildTeamViews(viewMode) {
+function buildTeamViews(viewMode, user) {
   const store = getStore();
+  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+  const permittedStudentIds = new Set(permittedStudents.map((s) => s.id));
   const studentMap = new Map(store.students.map((s) => [s.id, s]));
-  const teams = store.teams.map((t) => {
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+  const teamsUnsorted = permittedTeams.map((t) => {
     const members = t.member_ids.map((studentId) => {
       const s = studentMap.get(studentId);
       if (!s) return null;
+      const canSeeThisMember = user.role === "admin" || permittedStudentIds.has(studentId);
       const anonId = t.member_anon_map[studentId] || s.filter_payload.anon_id;
-      const masked = maskTurkishName(s.private_vault.real_name);
+      const masked = canSeeThisMember ? maskTurkishName(s.private_vault.real_name) : anonId;
       const base = {
         student_id: s.id,
         anon_id: anonId,
         assigned_role: t.roles[studentId] || s.filter_payload.role_preferences[0] || "\xDCye",
         masked_name: masked,
-        display_name: viewMode === "anon" ? anonId : viewMode === "local" ? s.private_vault.real_name : masked,
+        display_name: viewMode === "anon" || !canSeeThisMember ? anonId : viewMode === "local" ? s.private_vault.real_name : masked,
         institution_code: s.filter_payload.institution_code,
         grade_band: s.filter_payload.grade_band,
         skills: s.filter_payload.skills,
         weekly_hours: s.filter_payload.weekly_hours
       };
-      if (viewMode === "local") {
+      if (viewMode === "local" && canSeeThisMember) {
         base.real_name = s.private_vault.real_name;
         base.email = s.private_vault.email;
         base.phone = s.private_vault.phone;
@@ -2342,14 +3369,16 @@ function buildTeamViews(viewMode) {
       rag_titles: t.rag_titles,
       created_at: t.created_at,
       updated_at: t.updated_at,
-      members
+      members,
+      roadmap: t.roadmap
     };
   });
+  const teams = sortTeamsDescending(teamsUnsorted);
   const assignedSet = /* @__PURE__ */ new Set();
   for (const t of store.teams) {
     for (const id of t.member_ids) assignedSet.add(id);
   }
-  const unmatched = store.students.filter((s) => !assignedSet.has(s.id)).map((s) => {
+  const unmatched = permittedStudents.filter((s) => !assignedSet.has(s.id)).map((s) => {
     const masked = maskTurkishName(s.private_vault.real_name);
     return {
       id: s.id,
@@ -2370,26 +3399,312 @@ function buildTeamViews(viewMode) {
   });
   return { teams, unmatched };
 }
-app.get("/api/health", (req, res) => {
+app.get("/api/auth/status", (req, res) => {
   const store = getStore();
+  const envAdmin = getEnvAdminConfig();
+  const hasClaimedAdmin = Boolean(store.admin_credential_hash && store.admin_username);
+  const needsSetup = !envAdmin && !hasClaimedAdmin;
+  const token = extractBearerToken(req);
+  const session = getSessionByToken(token);
+  const user = session ? resolveUserFromId(session.userId) : null;
+  res.json({
+    needsSetup,
+    adminUsesEnv: Boolean(envAdmin),
+    authenticated: Boolean(user),
+    user
+  });
+});
+app.post("/api/auth/setup-admin", (req, res) => {
+  const envAdmin = getEnvAdminConfig();
+  const store = getStore();
+  if (envAdmin || store.admin_credential_hash) {
+    return res.status(409).json({
+      error: "Y\xF6netici hesab\u0131 zaten tan\u0131mlanm\u0131\u015F. L\xFCtfen giri\u015F yap\u0131n."
+    });
+  }
+  const username = String(req.body?.username || "Admin").trim();
+  const password = String(req.body?.password || "");
+  if (username.length < 2 || username.length > 48) {
+    return res.status(400).json({ error: "Kullan\u0131c\u0131 ad\u0131 2\u201348 karakter aras\u0131nda olmal\u0131d\u0131r." });
+  }
+  if (password.length < 6) {
+    return res.status(400).json({ error: "\u015Eifre en az 6 karakter olmal\u0131d\u0131r." });
+  }
+  store.admin_username = username;
+  store.admin_credential_hash = hashPassword(password);
+  saveStore(store);
+  const session = createSession({
+    id: "staff_admin_claimed",
+    username,
+    display_name: username,
+    role: "admin"
+  });
+  res.status(201).json({
+    token: session.token,
+    user: resolveUserFromId(session.userId)
+  });
+});
+app.post("/api/auth/login", (req, res) => {
+  const username = String(req.body?.username || "").trim();
+  const password = String(req.body?.password || "");
+  if (!username || !password) {
+    return res.status(400).json({ error: "Kullan\u0131c\u0131 ad\u0131 ve \u015Fifre zorunludur." });
+  }
+  const store = getStore();
+  const envAdmin = getEnvAdminConfig();
+  const lowerInput = username.toLocaleLowerCase("tr-TR");
+  if (envAdmin && envAdmin.username.toLocaleLowerCase("tr-TR") === lowerInput && timingSafeStringEqual(password, envAdmin.password)) {
+    const session = createSession({
+      id: ADMIN_ENV_ID,
+      username: envAdmin.username,
+      display_name: envAdmin.username,
+      role: "admin"
+    });
+    return res.json({ token: session.token, user: resolveUserFromId(session.userId) });
+  }
+  if (!envAdmin && store.admin_username && store.admin_credential_hash && store.admin_username.toLocaleLowerCase("tr-TR") === lowerInput && verifyPassword(password, store.admin_credential_hash)) {
+    const session = createSession({
+      id: "staff_admin_claimed",
+      username: store.admin_username,
+      display_name: store.admin_username,
+      role: "admin"
+    });
+    return res.json({ token: session.token, user: resolveUserFromId(session.userId) });
+  }
+  const account = store.staff.find(
+    (s) => s.username.toLocaleLowerCase("tr-TR") === lowerInput
+  );
+  if (account && verifyPassword(password, account.password_hash)) {
+    account.last_seen_at = (/* @__PURE__ */ new Date()).toISOString();
+    saveStore(store);
+    const session = createSession({
+      id: account.id,
+      username: account.username,
+      display_name: account.display_name,
+      role: account.role
+    });
+    const onlineIds = getActiveOnlineUserIds();
+    return res.json({ token: session.token, user: toPublicStaffUser(account, onlineIds) });
+  }
+  return res.status(401).json({ error: "Kullan\u0131c\u0131 ad\u0131 veya \u015Fifre hatal\u0131." });
+});
+app.post("/api/auth/logout", (req, res) => {
+  const token = extractBearerToken(req);
+  const session = getSessionByToken(token);
+  if (session) {
+    const store = getStore();
+    const acc = store.staff.find((s) => s.id === session.userId);
+    if (acc) {
+      acc.last_seen_at = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
+      saveStore(store);
+    }
+  }
+  deleteSession(token);
+  res.json({ ok: true });
+});
+app.post("/api/auth/heartbeat", requireAuth, (req, res) => {
+  const user = req.staffUser;
+  const store = getStore();
+  const acc = store.staff.find((s) => s.id === user.id);
+  if (acc) {
+    acc.last_seen_at = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  res.json({ ok: true, user: resolveUserFromId(user.id) });
+});
+app.get("/api/admin/staff", requireAdmin, (_req, res) => {
+  const store = getStore();
+  const onlineIds = getActiveOnlineUserIds();
+  const staff = store.staff.map((s) => toPublicStaffUser(s, onlineIds));
+  const datasets = [
+    {
+      id: DEMO_DATASET_ID,
+      label: "Yerle\u015Fik / Manuel \xD6\u011Frenci Kay\u0131tlar\u0131",
+      count: store.students.filter((stu) => {
+        const inImported = store.imported_files.some((f) => f.student_ids.includes(stu.id));
+        return !inImported;
+      }).length
+    },
+    ...store.imported_files.map((f) => ({
+      id: f.id,
+      label: f.file_name,
+      count: f.count,
+      imported_at: f.imported_at
+    }))
+  ];
+  res.json({ staff, datasets });
+});
+app.post("/api/admin/staff", requireAdmin, (req, res) => {
+  const username = String(req.body?.username || "").trim();
+  const displayName = String(req.body?.display_name || username).trim();
+  const password = String(req.body?.password || "");
+  const allowAllFiles = Boolean(req.body?.allow_all_files);
+  const allowedFileIds = Array.isArray(req.body?.allowed_file_ids) ? req.body.allowed_file_ids.map((x) => String(x)) : [];
+  if (username.length < 2 || username.length > 48) {
+    return res.status(400).json({ error: "Kullan\u0131c\u0131 ad\u0131 2\u201348 karakter olmal\u0131d\u0131r." });
+  }
+  if (password.length < 4) {
+    return res.status(400).json({ error: "\u015Eifre en az 4 karakter olmal\u0131d\u0131r." });
+  }
+  const store = getStore();
+  const envAdmin = getEnvAdminConfig();
+  const lower = username.toLocaleLowerCase("tr-TR");
+  if (envAdmin?.username.toLocaleLowerCase("tr-TR") === lower || store.admin_username?.toLocaleLowerCase("tr-TR") === lower || store.staff.some((s) => s.username.toLocaleLowerCase("tr-TR") === lower)) {
+    return res.status(409).json({ error: "Bu kullan\u0131c\u0131 ad\u0131 zaten kullan\u0131mda." });
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const account = {
+    id: `staff_${crypto6.randomBytes(4).toString("hex")}`,
+    username,
+    display_name: displayName.slice(0, 80) || username,
+    role: "client",
+    password_hash: hashPassword(password),
+    allowed_file_ids: allowedFileIds,
+    allow_all_files: allowAllFiles,
+    created_at: now,
+    updated_at: now
+  };
+  store.staff.push(account);
+  saveStore(store);
+  res.status(201).json({
+    staffMember: toPublicStaffUser(account, getActiveOnlineUserIds())
+  });
+});
+app.put("/api/admin/staff/:staffId", requireAdmin, (req, res) => {
+  const store = getStore();
+  const account = store.staff.find((s) => s.id === req.params.staffId);
+  if (!account) {
+    return res.status(404).json({ error: "Personel hesab\u0131 bulunamad\u0131." });
+  }
+  if (typeof req.body?.display_name === "string" && req.body.display_name.trim()) {
+    account.display_name = req.body.display_name.trim().slice(0, 80);
+  }
+  if (typeof req.body?.password === "string" && req.body.password.length > 0) {
+    if (req.body.password.length < 4) {
+      return res.status(400).json({ error: "Yeni \u015Fifre en az 4 karakter olmal\u0131d\u0131r." });
+    }
+    account.password_hash = hashPassword(req.body.password);
+  }
+  if (typeof req.body?.allow_all_files === "boolean") {
+    account.allow_all_files = req.body.allow_all_files;
+  }
+  if (Array.isArray(req.body?.allowed_file_ids)) {
+    account.allowed_file_ids = req.body.allowed_file_ids.map((x) => String(x));
+  }
+  account.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+  saveStore(store);
+  res.json({
+    staffMember: toPublicStaffUser(account, getActiveOnlineUserIds())
+  });
+});
+app.post("/api/admin/staff/:staffId/grant-all", requireAdmin, (req, res) => {
+  const store = getStore();
+  const account = store.staff.find((s) => s.id === req.params.staffId);
+  if (!account) {
+    return res.status(404).json({ error: "Personel hesab\u0131 bulunamad\u0131." });
+  }
+  account.allow_all_files = true;
+  account.allowed_file_ids = [
+    DEMO_DATASET_ID,
+    ...store.imported_files.map((f) => f.id)
+  ];
+  account.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+  saveStore(store);
+  res.json({
+    ok: true,
+    staffMember: toPublicStaffUser(account, getActiveOnlineUserIds())
+  });
+});
+app.delete("/api/admin/staff/:staffId", requireAdmin, (req, res) => {
+  const store = getStore();
+  const id = req.params.staffId;
+  const before = store.staff.length;
+  store.staff = store.staff.filter((s) => s.id !== id);
+  if (store.staff.length === before) {
+    return res.status(404).json({ error: "Personel hesab\u0131 bulunamad\u0131." });
+  }
+  deleteSessionsForUser(id);
+  saveStore(store);
+  res.json({ ok: true });
+});
+app.get("/api/admin/backup-payload", requireAdmin, (_req, res) => {
+  const store = getStore();
+  const onlineIds = getActiveOnlineUserIds();
+  const datasetByStudentId = /* @__PURE__ */ new Map();
+  for (const f of store.imported_files) {
+    for (const sid of f.student_ids) {
+      datasetByStudentId.set(sid, f.file_name);
+    }
+  }
+  const candidates = store.students.map((s) => ({
+    anonId: s.filter_payload.anon_id,
+    gradeBand: s.filter_payload.grade_band,
+    track: s.filter_payload.track,
+    institutionCode: s.filter_payload.institution_code,
+    weeklyHours: s.filter_payload.weekly_hours,
+    rolePreferences: s.filter_payload.role_preferences.slice(0, 8),
+    skills: s.filter_payload.skills.slice(0, 24),
+    datasetLabel: datasetByStudentId.get(s.id) || "Yerle\u015Fik Havuz"
+  }));
+  const teams = store.teams.map((t) => {
+    const memberCodes = [];
+    const memberRoles = {};
+    for (const mid of t.member_ids) {
+      const stu = store.students.find((s) => s.id === mid);
+      const code = t.member_anon_map[mid] || stu?.filter_payload.anon_id || mid;
+      memberCodes.push(code);
+      memberRoles[code] = t.roles[mid] || "\xDCye";
+    }
+    return {
+      teamId: t.id,
+      teamName: t.team_name,
+      track: t.track,
+      gradeBand: t.grade_band,
+      sharedVisionScore: t.shared_vision_score,
+      status: t.status,
+      rationale: scrubPII(t.rationale || "").cleaned.slice(0, 4e3),
+      memberCodes,
+      memberRoles,
+      roadmapSummary: t.roadmap ? scrubPII(t.roadmap.summary || "").cleaned.slice(0, 4e3) : void 0,
+      competitionName: t.roadmap?.competition_name
+    };
+  });
+  const presence = store.staff.map((s) => ({
+    staffId: s.id,
+    displayName: s.display_name,
+    role: s.role,
+    isOnline: onlineIds.has(s.id)
+  }));
+  res.json({
+    workspaceLabel: "Tunga AI \xC7al\u0131\u015Fma Alan\u0131",
+    candidates,
+    teams,
+    presence
+  });
+});
+app.get("/api/health", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = req.staffUser;
   const provider = getActiveProvider();
+  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
   res.json({
     ok: true,
     mode: provider.mode,
     providerLabel: provider.providerLabel,
     model: provider.model,
-    maskedStrataUrl: provider.maskedStrataUrl,
-    storagePath: STORE_PATH,
+    maskedStrataUrl: user.role === "admin" ? provider.maskedStrataUrl : null,
+    storagePath: user.role === "admin" ? STORE_PATH : "",
     queue: getQueueStatus(),
     counts: {
-      students: store.students.length,
-      teams: store.teams.length,
+      students: permittedStudents.length,
+      teams: permittedTeams.length,
+      approvedTeams: permittedTeams.filter((t) => t.status === "approved").length,
       regulations: store.regulations.length
     },
     isLoopbackRequest: isLoopbackRequest(req)
   });
 });
-app.get("/api/settings", (req, res) => {
+app.get("/api/settings", requireAdmin, (req, res) => {
   const provider = getActiveProvider();
   const local = readLocalStrataConfig();
   res.json({
@@ -2408,7 +3723,7 @@ app.get("/api/settings", (req, res) => {
     storagePath: STORE_PATH
   });
 });
-app.post("/api/settings/test-strata", requireLoopback, async (req, res) => {
+app.post("/api/settings/test-strata", requireAdmin, requireLoopback, async (req, res) => {
   try {
     const existing = readLocalStrataConfig();
     const rawBaseUrl = String(req.body?.baseUrl || existing?.baseUrl || "").trim();
@@ -2440,7 +3755,7 @@ app.post("/api/settings/test-strata", requireLoopback, async (req, res) => {
     });
   }
 });
-app.put("/api/settings/strata", requireLoopback, (req, res) => {
+app.put("/api/settings/strata", requireAdmin, requireLoopback, (req, res) => {
   try {
     const existing = readLocalStrataConfig();
     const baseUrl = validateStrataBaseUrl(String(req.body?.baseUrl || existing?.baseUrl || ""));
@@ -2479,12 +3794,12 @@ app.put("/api/settings/strata", requireLoopback, (req, res) => {
     });
   }
 });
-app.post("/api/settings/clear-strata", requireLoopback, (_req, res) => {
+app.post("/api/settings/clear-strata", requireAdmin, requireLoopback, (_req, res) => {
   clearLocalStrataConfig();
   const provider = getActiveProvider();
   res.json({ ok: true, mode: provider.mode, providerLabel: provider.providerLabel });
 });
-app.get("/api/update/status", requireLoopback, async (req, res) => {
+app.get("/api/update/status", requireAdmin, requireLoopback, async (req, res) => {
   try {
     const fetchRemote = String(req.query.fetch || "1") !== "0";
     const status = await checkForUpdates(fetchRemote);
@@ -2495,7 +3810,7 @@ app.get("/api/update/status", requireLoopback, async (req, res) => {
     });
   }
 });
-app.put("/api/update/preferences", requireLoopback, (req, res) => {
+app.put("/api/update/preferences", requireAdmin, requireLoopback, (req, res) => {
   try {
     const prefs = writeUpdatePreferences({
       autoCheckOnLaunch: req.body?.autoCheckOnLaunch,
@@ -2508,7 +3823,7 @@ app.put("/api/update/preferences", requireLoopback, (req, res) => {
     });
   }
 });
-app.post("/api/update/connect-repo", requireLoopback, async (req, res) => {
+app.post("/api/update/connect-repo", requireAdmin, requireLoopback, async (req, res) => {
   try {
     const repoUrl = String(req.body?.repoUrl || "").trim();
     const status = await connectGitRemote(repoUrl);
@@ -2520,7 +3835,7 @@ app.post("/api/update/connect-repo", requireLoopback, async (req, res) => {
     });
   }
 });
-app.post("/api/update/apply", requireLoopback, async (_req, res) => {
+app.post("/api/update/apply", requireAdmin, requireLoopback, async (_req, res) => {
   try {
     const result = await applyUpdate();
     res.json(result);
@@ -2536,18 +3851,21 @@ app.post("/api/update/apply", requireLoopback, async (_req, res) => {
     });
   }
 });
-app.get("/api/students", (_req, res) => {
+app.get("/api/students", requireAuth, (req, res) => {
   const store = getStore();
+  const permitted = filterStudentsByAccess(store.students, store.imported_files, req.staffUser);
   res.json({
-    students: store.students.map(formatStudentForClient),
-    demoCount: store.students.filter((s) => s.is_demo).length
+    students: permitted.map(formatStudentForClient),
+    demoCount: permitted.filter((s) => s.is_demo).length
   });
 });
-app.get("/api/students/imports", (_req, res) => {
+app.get("/api/students/imports", requireAuth, (req, res) => {
   const store = getStore();
-  res.json({ importedFiles: store.imported_files });
+  const user = req.staffUser;
+  const files = user.role === "admin" || user.allow_all_files ? store.imported_files : store.imported_files.filter((f) => canUserAccessDataset(user, f.id));
+  res.json({ importedFiles: files });
 });
-app.delete("/api/students/imports/:importId", (req, res) => {
+app.delete("/api/students/imports/:importId", requireAdmin, (req, res) => {
   const store = getStore();
   const importId = String(req.params.importId || "").trim();
   const record = store.imported_files.find((f) => f.id === importId);
@@ -2566,6 +3884,9 @@ app.delete("/api/students/imports/:importId", (req, res) => {
     (uid) => !removeSet.has(uid)
   );
   store.imported_files = store.imported_files.filter((f) => f.id !== importId);
+  for (const s of store.staff) {
+    s.allowed_file_ids = s.allowed_file_ids.filter((fid) => fid !== importId);
+  }
   saveStore(store);
   res.json({
     ok: true,
@@ -2573,7 +3894,7 @@ app.delete("/api/students/imports/:importId", (req, res) => {
     remainingStudents: store.students.length
   });
 });
-app.post("/api/students", (req, res) => {
+app.post("/api/students", requireAuth, (req, res) => {
   try {
     const body = req.body || {};
     const realName = String(body.real_name || "").replace(/\s+/g, " ").trim();
@@ -2599,7 +3920,7 @@ app.post("/api/students", (req, res) => {
     });
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
-      id: `stu_${crypto4.randomBytes(4).toString("hex")}`,
+      id: `stu_${crypto6.randomBytes(4).toString("hex")}`,
       is_demo: false,
       created_at: now,
       updated_at: now,
@@ -2633,8 +3954,12 @@ app.post("/api/students", (req, res) => {
     res.status(400).json({ error: err instanceof Error ? err.message : "\xD6\u011Frenci eklenemedi." });
   }
 });
-app.put("/api/students/:id", (req, res) => {
+app.put("/api/students/:id", requireAuth, (req, res) => {
   const store = getStore();
+  const permitted = filterStudentsByAccess(store.students, store.imported_files, req.staffUser);
+  if (!permitted.some((s) => s.id === req.params.id)) {
+    return res.status(403).json({ error: "Bu \xF6\u011Frenci kayd\u0131n\u0131 d\xFCzenleme yetkiniz yok." });
+  }
   const idx = store.students.findIndex((s) => s.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: "\xD6\u011Frenci bulunamad\u0131." });
   const body = req.body || {};
@@ -2680,7 +4005,7 @@ app.put("/api/students/:id", (req, res) => {
   saveStore(store);
   res.json({ student: formatStudentForClient(updated) });
 });
-app.delete("/api/students/:id", (req, res) => {
+app.delete("/api/students/:id", requireAdmin, (req, res) => {
   const store = getStore();
   const id = req.params.id;
   const before = store.students.length;
@@ -2700,9 +4025,13 @@ app.delete("/api/students/:id", (req, res) => {
   saveStore(store);
   res.json({ ok: true });
 });
-app.post("/api/students/:id/document", upload.single("file"), async (req, res) => {
+app.post("/api/students/:id/document", requireAuth, upload.single("file"), async (req, res) => {
   try {
     const store = getStore();
+    const permitted = filterStudentsByAccess(store.students, store.imported_files, req.staffUser);
+    if (!permitted.some((s) => s.id === req.params.id)) {
+      return res.status(403).json({ error: "Bu \xF6\u011Frenci kayd\u0131na eri\u015Fim yetkiniz yok." });
+    }
     const student = store.students.find((s) => s.id === req.params.id);
     if (!student) return res.status(404).json({ error: "\xD6\u011Frenci bulunamad\u0131." });
     let extractedText = "";
@@ -2743,8 +4072,12 @@ app.post("/api/students/:id/document", upload.single("file"), async (req, res) =
     res.status(400).json({ error: err instanceof Error ? err.message : "Belge i\u015Flenemedi." });
   }
 });
-app.delete("/api/students/:id/document", (req, res) => {
+app.delete("/api/students/:id/document", requireAuth, (req, res) => {
   const store = getStore();
+  const permitted = filterStudentsByAccess(store.students, store.imported_files, req.staffUser);
+  if (!permitted.some((s) => s.id === req.params.id)) {
+    return res.status(403).json({ error: "Bu \xF6\u011Frenci kayd\u0131na eri\u015Fim yetkiniz yok." });
+  }
   const student = store.students.find((s) => s.id === req.params.id);
   if (!student) return res.status(404).json({ error: "\xD6\u011Frenci bulunamad\u0131." });
   const nextRawFields = {
@@ -2766,7 +4099,7 @@ app.delete("/api/students/:id/document", (req, res) => {
   saveStore(store);
   res.json({ student: formatStudentForClient(student) });
 });
-app.post("/api/students/import", (req, res) => {
+app.post("/api/students/import", requireAuth, (req, res) => {
   try {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     if (rows.length === 0) {
@@ -2795,7 +4128,7 @@ app.post("/api/students/import", (req, res) => {
         institutionName
       });
       totalPiiWarnings += warnings.length;
-      const studentId = `stu_${crypto4.randomBytes(4).toString("hex")}`;
+      const studentId = `stu_${crypto6.randomBytes(4).toString("hex")}`;
       createdStudentIds.push(studentId);
       store.students.push({
         id: studentId,
@@ -2827,14 +4160,21 @@ app.post("/api/students/import", (req, res) => {
     }
     let importedFile = null;
     if (importedCount > 0) {
+      const importId = `imp_${crypto6.randomBytes(4).toString("hex")}`;
       importedFile = {
-        id: `imp_${crypto4.randomBytes(4).toString("hex")}`,
+        id: importId,
         file_name: safeFileName,
         imported_at: now,
         student_ids: createdStudentIds,
         count: importedCount
       };
       store.imported_files.unshift(importedFile);
+      if (req.staffUser?.role === "client") {
+        const uploader = store.staff.find((s) => s.id === req.staffUser.id);
+        if (uploader && !uploader.allowed_file_ids.includes(importId)) {
+          uploader.allowed_file_ids.push(importId);
+        }
+      }
     }
     saveStore(store);
     res.status(201).json({
@@ -2848,8 +4188,12 @@ app.post("/api/students/import", (req, res) => {
     res.status(400).json({ error: err instanceof Error ? err.message : "CSV i\xE7e aktar\u0131m hatas\u0131." });
   }
 });
-app.get("/api/students/:id/payload-preview", (req, res) => {
+app.get("/api/students/:id/payload-preview", requireAuth, (req, res) => {
   const store = getStore();
+  const permitted = filterStudentsByAccess(store.students, store.imported_files, req.staffUser);
+  if (!permitted.some((s) => s.id === req.params.id)) {
+    return res.status(403).json({ error: "Bu \xF6\u011Frenci kayd\u0131na eri\u015Fim yetkiniz yok." });
+  }
   const student = store.students.find((s) => s.id === req.params.id);
   if (!student) return res.status(404).json({ error: "\xD6\u011Frenci bulunamad\u0131." });
   const { scrubbed, warnings } = scrubVectorFields(student.vector_text_fields, {
@@ -2865,11 +4209,11 @@ app.get("/api/students/:id/payload-preview", (req, res) => {
     pii_warnings: Array.from(/* @__PURE__ */ new Set([...student.pii_warnings, ...warnings]))
   });
 });
-app.get("/api/regulations", (_req, res) => {
+app.get("/api/regulations", requireAuth, (_req, res) => {
   const store = getStore();
   res.json({ regulations: store.regulations });
 });
-app.post("/api/regulations", upload.single("file"), async (req, res) => {
+app.post("/api/regulations", requireAuth, upload.single("file"), async (req, res) => {
   try {
     let text = "";
     let sourceFileName;
@@ -2886,7 +4230,7 @@ app.post("/api/regulations", upload.single("file"), async (req, res) => {
     const title = String(req.body?.title || sourceFileName || "Yeni Y\xF6netmelik").trim();
     const trackRaw = String(req.body?.track || "Genel").trim();
     const track = trackRaw === "Genel" ? "Genel" : sanitizeTrack(trackRaw);
-    const regId = `reg_${crypto4.randomBytes(4).toString("hex")}`;
+    const regId = `reg_${crypto6.randomBytes(4).toString("hex")}`;
     const chunks = chunkRegulationText(regId, text, 500, 800);
     const doc = {
       id: regId,
@@ -2906,7 +4250,7 @@ app.post("/api/regulations", upload.single("file"), async (req, res) => {
     res.status(400).json({ error: err instanceof Error ? err.message : "Y\xF6netmelik eklenemedi." });
   }
 });
-app.delete("/api/regulations/:id", (req, res) => {
+app.delete("/api/regulations/:id", requireAdmin, (req, res) => {
   const store = getStore();
   const before = store.regulations.length;
   store.regulations = store.regulations.filter((r) => r.id !== req.params.id);
@@ -2916,10 +4260,10 @@ app.delete("/api/regulations/:id", (req, res) => {
   saveStore(store);
   res.json({ ok: true });
 });
-app.get("/api/rules", (_req, res) => {
+app.get("/api/rules", requireAuth, (_req, res) => {
   res.json({ rules: getStore().rules });
 });
-app.put("/api/rules", (req, res) => {
+app.put("/api/rules", requireAdmin, (req, res) => {
   const store = getStore();
   const b = req.body || {};
   const minSize = Math.max(2, Math.min(6, Number(b.min_team_size ?? store.rules.min_team_size) || 2));
@@ -2940,14 +4284,14 @@ app.put("/api/rules", (req, res) => {
   saveStore(store);
   res.json({ rules });
 });
-app.get("/api/matching/preview", (_req, res) => {
+app.get("/api/matching/preview", requireAuth, (_req, res) => {
   res.json({
     batches: previewMatchingBatches(),
     provider: getActiveProvider(),
     queue: getQueueStatus()
   });
 });
-app.post("/api/matching/run", (_req, res) => {
+app.post("/api/matching/run", requireAuth, (_req, res) => {
   try {
     const job = enqueueMatchingJob();
     res.status(202).json({ job });
@@ -2955,26 +4299,31 @@ app.post("/api/matching/run", (_req, res) => {
     res.status(400).json({ error: err instanceof Error ? err.message : "E\u015Fle\u015Ftirme ba\u015Flat\u0131lamad\u0131." });
   }
 });
-app.get("/api/matching/jobs", (_req, res) => {
+app.get("/api/matching/jobs", requireAuth, (_req, res) => {
   const store = getStore();
   res.json({ jobs: store.jobs, queue: getQueueStatus() });
 });
-app.get("/api/matching/jobs/:jobId", (req, res) => {
+app.get("/api/matching/jobs/:jobId", requireAuth, (req, res) => {
   const store = getStore();
   const job = store.jobs.find((j) => j.id === req.params.jobId);
   if (!job) return res.status(404).json({ error: "E\u015Fle\u015Ftirme i\u015Fi bulunamad\u0131." });
   res.json({ job, queue: getQueueStatus() });
 });
-app.get("/api/teams", (req, res) => {
+app.get("/api/teams", requireAuth, (req, res) => {
   const viewParam = String(req.query.view || "masked");
   const viewMode = viewParam === "anon" || viewParam === "local" ? viewParam : "masked";
   res.json({
     view: viewMode,
-    ...buildTeamViews(viewMode)
+    ...buildTeamViews(viewMode, req.staffUser)
   });
 });
-app.patch("/api/teams/:teamId", (req, res) => {
+app.patch("/api/teams/:teamId", requireAuth, (req, res) => {
   const store = getStore();
+  const user = req.staffUser;
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+  if (!permittedTeams.some((t) => t.id === req.params.teamId)) {
+    return res.status(403).json({ error: "Bu tak\u0131m \xFCzerinde d\xFCzenleme yetkiniz yok." });
+  }
   const team = store.teams.find((t) => t.id === req.params.teamId);
   if (!team) return res.status(404).json({ error: "Tak\u0131m bulunamad\u0131." });
   const action = String(req.body?.action || "");
@@ -3024,12 +4373,49 @@ app.patch("/api/teams/:teamId", (req, res) => {
   }
   saveStore(store);
   const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
-  res.json({ ok: true, ...buildTeamViews(viewMode) });
+  res.json({ ok: true, ...buildTeamViews(viewMode, user) });
 });
-app.get("/api/teams/export", (req, res) => {
+app.post("/api/teams/:teamId/roadmap", requireAuth, async (req, res) => {
+  try {
+    const store = getStore();
+    const user = req.staffUser;
+    const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+    if (!permittedTeams.some((t) => t.id === req.params.teamId)) {
+      return res.status(403).json({ error: "Bu tak\u0131m i\xE7in yol haritas\u0131 olu\u015Fturma yetkiniz yok." });
+    }
+    const team = store.teams.find((t) => t.id === req.params.teamId);
+    if (!team) return res.status(404).json({ error: "Tak\u0131m bulunamad\u0131." });
+    if (team.status !== "approved") {
+      return res.status(400).json({
+        error: "S\xFCreden tasarruf etmek i\xE7in yol haritas\u0131 yaln\u0131zca onaylanan tak\u0131mlar i\xE7in \xFCretilir."
+      });
+    }
+    const competitionName = String(req.body?.competition_name || team.track).trim();
+    const category = String(req.body?.category || team.grade_band).trim();
+    const customNotes = String(req.body?.custom_notes || "").trim();
+    const studentsById = new Map(store.students.map((s) => [s.id, s]));
+    const roadmap = await generateTeamRoadmap({
+      team,
+      studentsById,
+      competitionName,
+      category,
+      customNotes
+    });
+    team.roadmap = roadmap;
+    team.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+    saveStore(store);
+    const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
+    res.json({ ok: true, roadmap, ...buildTeamViews(viewMode, user) });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Yol haritas\u0131 olu\u015Fturulamad\u0131."
+    });
+  }
+});
+app.get("/api/teams/export", requireAuth, (req, res) => {
   const modeParam = String(req.query.mode || "masked");
   const mode = modeParam === "anon" || modeParam === "local" ? modeParam : "masked";
-  const { teams, unmatched } = buildTeamViews(mode);
+  const { teams, unmatched } = buildTeamViews(mode, req.staffUser);
   const statusLabel = (s) => s === "approved" ? "Onayland\u0131" : s === "hold" ? "Beklemede" : "\xD6neri";
   const headers = mode === "local" ? [
     "Tak\u0131m Ad\u0131",
@@ -3133,7 +4519,103 @@ app.get("/api/teams/export", (req, res) => {
   );
   res.send(csv);
 });
-app.post("/api/data/clear-students", (req, res) => {
+app.post("/api/assistant/chat", requireAuth, async (req, res) => {
+  try {
+    const message = String(req.body?.message || "").trim();
+    if (!message) {
+      return res.status(400).json({ error: "Mesaj bo\u015F olamaz." });
+    }
+    const history = Array.isArray(req.body?.history) ? req.body.history.filter((h) => h && typeof h === "object").map((h) => ({
+      role: h.role === "assistant" ? "assistant" : "user",
+      content: String(h.content || "").slice(0, 1200)
+    })) : [];
+    const reviseContext = req.body?.revise_context && typeof req.body.revise_context === "object" ? req.body.revise_context : null;
+    const store = getStore();
+    const user = req.staffUser;
+    const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+    const permittedTeams = sortTeamsDescending(
+      filterTeamsByAccess(store.teams, store.students, store.imported_files, user)
+    );
+    const result = await chatWithAssistant({
+      message,
+      history,
+      reviseContext,
+      user,
+      permittedStudents,
+      permittedTeams,
+      rules: store.rules
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Asistan yan\u0131t \xFCretemedi."
+    });
+  }
+});
+app.post("/api/assistant/apply", requireAuth, (req, res) => {
+  const proposal = req.body?.proposal;
+  if (!proposal || typeof proposal !== "object") {
+    return res.status(400).json({ error: "Uygulanacak \xF6neri bulunamad\u0131." });
+  }
+  const store = getStore();
+  const user = req.staffUser;
+  const permittedStudents = filterStudentsByAccess(store.students, store.imported_files, user);
+  const permittedTeams = filterTeamsByAccess(store.teams, store.students, store.imported_files, user);
+  const previousUnmatchedIds = [...store.unmatched_student_ids];
+  const applied = applyEditProposal(
+    store,
+    proposal,
+    new Set(permittedTeams.map((t) => t.id)),
+    new Set(permittedStudents.map((s) => s.id))
+  );
+  if (!applied.ok || !applied.previousTeamSnapshot || !applied.team) {
+    return res.status(400).json({ error: applied.error || "De\u011Fi\u015Fiklik uygulanamad\u0131." });
+  }
+  const undoId = `undo_${crypto6.randomBytes(5).toString("hex")}`;
+  undoEntries.set(undoId, {
+    id: undoId,
+    userId: user.id,
+    teamId: applied.team.id,
+    previousTeamSnapshot: applied.previousTeamSnapshot,
+    previousUnmatchedIds,
+    createdAt: Date.now()
+  });
+  if (undoEntries.size > 30) {
+    const oldestKey = undoEntries.keys().next().value;
+    if (oldestKey) undoEntries.delete(oldestKey);
+  }
+  saveStore(store);
+  const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
+  res.json({
+    ok: true,
+    undoId,
+    ...buildTeamViews(viewMode, user)
+  });
+});
+app.post("/api/assistant/undo", requireAuth, (req, res) => {
+  const undoId = String(req.body?.undoId || "").trim();
+  const entry = undoEntries.get(undoId);
+  if (!entry) {
+    return res.status(404).json({ error: "Geri al\u0131nacak de\u011Fi\u015Fiklik bulunamad\u0131 veya s\xFCresi doldu." });
+  }
+  if (entry.userId !== req.staffUser.id && req.staffUser.role !== "admin") {
+    return res.status(403).json({ error: "Bu de\u011Fi\u015Fikli\u011Fi geri alma yetkiniz yok." });
+  }
+  const store = getStore();
+  const idx = store.teams.findIndex((t) => t.id === entry.teamId);
+  if (idx !== -1) {
+    store.teams[idx] = entry.previousTeamSnapshot;
+  }
+  store.unmatched_student_ids = entry.previousUnmatchedIds;
+  undoEntries.delete(undoId);
+  saveStore(store);
+  const viewMode = req.body?.view === "anon" || req.body?.view === "local" ? req.body.view : "masked";
+  res.json({
+    ok: true,
+    ...buildTeamViews(viewMode, req.staffUser)
+  });
+});
+app.post("/api/data/clear-students", requireAdmin, (req, res) => {
   const onlyDemo = Boolean(req.body?.onlyDemo);
   const store = getStore();
   if (onlyDemo) {
@@ -3158,7 +4640,7 @@ app.post("/api/data/clear-students", (req, res) => {
   saveStore(store);
   res.json({ ok: true, remainingStudents: store.students.length });
 });
-app.post("/api/data/reset-rules", (_req, res) => {
+app.post("/api/data/reset-rules", requireAdmin, (_req, res) => {
   const store = getStore();
   store.rules = { ...DEFAULT_RULES };
   saveStore(store);

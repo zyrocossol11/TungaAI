@@ -39,6 +39,7 @@ export function MatchingCenterView({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showJsonPreview, setShowJsonPreview] = useState(false);
+  const [showAuditDetails, setShowAuditDetails] = useState(false);
   const [selectedAuditIdx, setSelectedAuditIdx] = useState<number>(0);
 
   const loadData = async () => {
@@ -302,69 +303,94 @@ export function MatchingCenterView({
         </div>
       </section>
 
-      {/* Latest Audit Log */}
+      {/* Latest Audit Log (collapsible for teacher simplicity) */}
       {latestJob && latestJob.audit_logs.length > 0 && (
-        <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Son Çalıştırma Denetim Kaydı ({latestJob.id})
-            </h2>
-            <div className="flex flex-wrap gap-1.5">
-              {latestJob.audit_logs.map((log, i) => (
-                <button
-                  key={log.batch_index}
-                  type="button"
-                  onClick={() => setSelectedAuditIdx(i)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                    selectedAuditIdx === i
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
-                  }`}
-                >
-                  Parti #{log.batch_index}
-                </button>
-              ))}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <button
+            type="button"
+            onClick={() => setShowAuditDetails((v) => !v)}
+            aria-expanded={showAuditDetails}
+            className="flex w-full items-center justify-between text-left"
+          >
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Teknik Ayrıntılar (İsteğe Bağlı)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Son eşleştirme çalıştırmasının istek ve yanıt kayıtlarını inceleyin.
+              </p>
             </div>
-          </div>
+            {showAuditDetails ? (
+              <ChevronUp className="h-4 w-4 text-slate-500" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-slate-500" />
+            )}
+          </button>
 
-          {latestJob.audit_logs[selectedAuditIdx] && (() => {
-            const log = latestJob.audit_logs[selectedAuditIdx];
-            return (
-              <div className="mt-4 space-y-4">
-                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-                  <span>{log.pool_label}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{log.provider_used} ({log.model_used})</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">{log.duration_ms} ms</span>
-                  <span aria-hidden="true">·</span>
-                  <span>Deneme: {log.attempt_count}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{log.teams_created} takım</span>
-                </div>
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <div>
-                    <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                      {sendUnmasked
-                        ? 'Gönderilen İstek (Maskelemesiz Yerel Mod)'
-                        : 'Gönderilen Anonim İstek (CAND_xxxx)'}
-                    </p>
-                    <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
-                      {log.sanitized_request_json}
-                    </pre>
-                  </div>
-                  <div>
-                    <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Ham Model Yanıtı (AR Çözümleme Öncesi)
-                    </p>
-                    <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-teal-100">
-                      {log.raw_response_json}
-                    </pre>
-                  </div>
+          {showAuditDetails && (
+            <div className="mt-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                  Kayıt: {latestJob.id}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {latestJob.audit_logs.map((log, i) => (
+                    <button
+                      key={log.batch_index}
+                      type="button"
+                      onClick={() => setSelectedAuditIdx(i)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                        selectedAuditIdx === i
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      Parti #{log.batch_index}
+                    </button>
+                  ))}
                 </div>
               </div>
-            );
-          })()}
+
+              {latestJob.audit_logs[selectedAuditIdx] && (() => {
+                const log = latestJob.audit_logs[selectedAuditIdx];
+                return (
+                  <div className="mt-4 space-y-4">
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
+                      <span>{log.pool_label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{log.provider_used} ({log.model_used})</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">{log.duration_ms} ms</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Deneme: {log.attempt_count}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{log.teams_created} takım</span>
+                    </div>
+                    <div className="grid gap-4 lg:grid-cols-2">
+                      <div>
+                        <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                          {sendUnmasked
+                            ? 'Gönderilen İstek (Maskelemesiz Yerel Mod)'
+                            : 'Gönderilen Anonim İstek (CAND_xxxx)'}
+                        </p>
+                        <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
+                          {log.sanitized_request_json}
+                        </pre>
+                      </div>
+                      <div>
+                        <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Ham Model Yanıtı
+                        </p>
+                        <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-teal-100">
+                          {log.raw_response_json}
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </section>
       )}
     </div>

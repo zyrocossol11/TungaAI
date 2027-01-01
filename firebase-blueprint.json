@@ -1,0 +1,271 @@
+{
+  "entities": {
+    "AnonymousBackupMeta": {
+      "title": "AnonymousBackupMeta",
+      "description": "Metadata and summary of an anonymized Tunga AI cloud backup snapshot owned by a verified staff Google account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account that owns this backup workspace."
+        },
+        "workspaceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display label for the backed-up school or program workspace."
+        },
+        "studentCount": {
+          "type": "number",
+          "description": "Number of anonymized candidate records in the snapshot."
+        },
+        "teamCount": {
+          "type": "number",
+          "description": "Number of teams included in the snapshot."
+        },
+        "approvedTeamCount": {
+          "type": "number",
+          "description": "Number of approved teams included in the snapshot."
+        },
+        "payloadVersion": {
+          "type": "number",
+          "description": "Schema version of the anonymized backup payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the backup record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the backup record was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "workspaceLabel",
+        "studentCount",
+        "teamCount",
+        "approvedTeamCount",
+        "payloadVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AnonymizedTeamBackup": {
+      "title": "AnonymizedTeamBackup",
+      "description": "Strictly anonymized team record (CAND_xxxx codes only, zero PII) plus optional approved competition roadmap.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "track": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "gradeBand": {
+          "type": "string",
+          "enum": ["Ortaokul", "Lise"]
+        },
+        "sharedVisionScore": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["proposed", "approved", "hold"]
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "memberCodes": {
+          "type": "array",
+          "description": "Bounded list of anonymous CAND_xxxx codes (max 12)."
+        },
+        "memberRoles": {
+          "type": "object",
+          "description": "Map of anonymous CAND_xxxx code to assigned team role."
+        },
+        "roadmapSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "competitionName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "teamId",
+        "teamName",
+        "track",
+        "gradeBand",
+        "sharedVisionScore",
+        "status",
+        "rationale",
+        "memberCodes",
+        "memberRoles",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AnonymizedCandidateBackup": {
+      "title": "AnonymizedCandidateBackup",
+      "description": "Scrubbed candidate vector metadata (CAND_xxxx, Kurum_A, no real name/email/phone) for cross-device team recovery.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "anonId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gradeBand": {
+          "type": "string",
+          "enum": ["Ortaokul", "Lise"]
+        },
+        "track": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "institutionCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "weeklyHours": {
+          "type": "number"
+        },
+        "rolePreferences": {
+          "type": "array",
+          "description": "Bounded list of preferred team roles (max 8)."
+        },
+        "skills": {
+          "type": "array",
+          "description": "Bounded list of normalized skill tags (max 24)."
+        },
+        "datasetLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "anonId",
+        "gradeBand",
+        "track",
+        "institutionCode",
+        "weeklyHours",
+        "rolePreferences",
+        "skills",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffPresence": {
+      "title": "StaffPresence",
+      "description": "Lightweight online/offline presence state for staff accounts synced to the owner's backup workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "staffId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "client"]
+        },
+        "isOnline": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "staffId",
+        "displayName",
+        "role",
+        "isOnline",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/backups/{ownerId}": {
+      "schema": { "$ref": "#/entities/AnonymousBackupMeta" },
+      "description": "Top-level metadata document for a verified user's anonymized cloud backup."
+    },
+    "/backups/{ownerId}/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/AnonymizedTeamBackup" },
+      "description": "Strictly anonymized teams and approved roadmap summaries scoped to ownerId."
+    },
+    "/backups/{ownerId}/candidates/{anonId}": {
+      "schema": { "$ref": "#/entities/AnonymizedCandidateBackup" },
+      "description": "Strictly anonymized candidate metadata (zero PII) scoped to ownerId."
+    },
+    "/backups/{ownerId}/presence/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffPresence" },
+      "description": "Online/offline presence summaries for staff accounts scoped to ownerId."
+    }
+  }
+}
