@@ -440,6 +440,43 @@ app.get('/api/students', (_req, res) => {
   });
 });
 
+app.get('/api/students/imports', (_req, res) => {
+  const store = getStore();
+  res.json({ importedFiles: store.imported_files });
+});
+
+app.delete('/api/students/imports/:importId', (req, res) => {
+  const store = getStore();
+  const importId = String(req.params.importId || '').trim();
+  const record = store.imported_files.find((f) => f.id === importId);
+  if (!record) {
+    return res.status(404).json({ error: 'İçe aktarılan dosya kaydı bulunamadı.' });
+  }
+
+  const removeSet = new Set(record.student_ids);
+  const beforeStudents = store.students.length;
+  store.students = store.students.filter((s) => !removeSet.has(s.id));
+  const removedStudents = beforeStudents - store.students.length;
+
+  store.teams = store.teams
+    .map((t) => ({
+      ...t,
+      member_ids: t.member_ids.filter((mid) => !removeSet.has(mid)),
+    }))
+    .filter((t) => t.member_ids.length > 0);
+  store.unmatched_student_ids = store.unmatched_student_ids.filter(
+    (uid) => !removeSet.has(uid),
+  );
+  store.imported_files = store.imported_files.filter((f) => f.id !== importId);
+
+  saveStore(store);
+  res.json({
+    ok: true,
+    removedStudents,
+    remainingStudents: store.students.length,
+  });
+});
+
 app.post('/api/students', (req, res) => {
   try {
     const body = req.body || {};
@@ -581,6 +618,12 @@ app.delete('/api/students/:id', (req, res) => {
     }))
     .filter((t) => t.member_ids.length > 0);
   store.unmatched_student_ids = store.unmatched_student_ids.filter((uid) => uid !== id);
+  store.imported_files = store.imported_files
+    .map((f) => {
+      const nextIds = f.student_ids.filter((sid) => sid !== id);
+      return { ...f, student_ids: nextIds, count: nextIds.length };
+    })
+    .filter((f) => f.student_ids.length > 0);
   saveStore(store);
   res.json({ ok: true });
 });
@@ -635,6 +678,33 @@ app.post('/api/students/:id/document', upload.single('file'), async (req, res) =
   }
 });
 
+app.delete('/api/students/:id/document', (req, res) => {
+  const store = getStore();
+  const student = store.students.find((s) => s.id === req.params.id);
+  if (!student) return res.status(404).json({ error: 'Öğrenci bulunamadı.' });
+
+  const nextRawFields = {
+    ...(student.raw_vector_text_fields || student.vector_text_fields),
+    portfolio_summary: '',
+  };
+  const { scrubbed, warnings } = scrubVectorFields(nextRawFields, {
+    realName: student.private_vault.real_name,
+    institutionName: student.private_vault.institution_name,
+  });
+
+  delete student.portfolio_file_name;
+  student.raw_vector_text_fields = nextRawFields;
+  student.vector_text_fields = scrubbed;
+  student.pii_warnings = warnings;
+  student.vector_ready = Boolean(
+    scrubbed.project_idea || scrubbed.problem_interest || scrubbed.portfolio_summary,
+  );
+  student.updated_at = new Date().toISOString();
+
+  saveStore(store);
+  res.json({ student: formatStudentForClient(student) });
+});
+
 app.post('/api/students/import', (req, res) => {
   try {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
@@ -642,9 +712,15 @@ app.post('/api/students/import', (req, res) => {
       return res.status(400).json({ error: 'İçe aktarılacak geçerli satır bulunamadı.' });
     }
 
+    const rawFileName = String(req.body?.file_name || '').trim();
+    const safeFileName = rawFileName
+      ? path.basename(rawFileName.replace(/\\/g, '/')).slice(0, 140) || 'ice-aktarim.csv'
+      : 'ice-aktarim.csv';
+
     const store = getStore();
     const usedAnon = new Set(store.students.map((s) => s.filter_payload.anon_id));
     const now = new Date().toISOString();
+    const createdStudentIds: string[] = [];
     let importedCount = 0;
     let totalPiiWarnings = 0;
 
@@ -664,8 +740,11 @@ app.post('/api/students/import', (req, res) => {
       });
       totalPiiWarnings += warnings.length;
 
+      const studentId = `stu_${crypto.randomBytes(4).toString('hex')}`;
+      createdStudentIds.push(studentId);
+
       store.students.push({
-        id: `stu_${crypto.randomBytes(4).toString('hex')}`,
+        id: studentId,
         is_demo: false,
         created_at: now,
         updated_at: now,
@@ -693,12 +772,25 @@ app.post('/api/students/import', (req, res) => {
       importedCount++;
     }
 
+    let importedFile = null;
+    if (importedCount > 0) {
+      importedFile = {
+        id: `imp_${crypto.randomBytes(4).toString('hex')}`,
+        file_name: safeFileName,
+        imported_at: now,
+        student_ids: createdStudentIds,
+        count: importedCount,
+      };
+      store.imported_files.unshift(importedFile);
+    }
+
     saveStore(store);
     res.status(201).json({
       ok: true,
       importedCount,
       totalPiiWarnings,
       totalStudents: store.students.length,
+      importedFile,
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'CSV içe aktarım hatası.' });
@@ -1059,8 +1151,15 @@ app.post('/api/data/clear-students', (req, res) => {
       }))
       .filter((t) => t.member_ids.length > 0);
     store.unmatched_student_ids = store.unmatched_student_ids.filter((id) => !removedIds.has(id));
+    store.imported_files = store.imported_files
+      .map((f) => {
+        const nextIds = f.student_ids.filter((sid) => !removedIds.has(sid));
+        return { ...f, student_ids: nextIds, count: nextIds.length };
+      })
+      .filter((f) => f.student_ids.length > 0);
   } else {
     store.students = [];
+    store.imported_files = [];
     store.teams = [];
     store.unmatched_student_ids = [];
     store.institution_codes = {};

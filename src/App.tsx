@@ -16,6 +16,7 @@ import {
 import type {
   HardFilterRules,
   HealthResponse,
+  ImportedFileRecord,
   PrivacyViewMode,
   PublicSettingsResponse,
   RegulationDoc,
@@ -65,6 +66,7 @@ export default function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [settings, setSettings] = useState<PublicSettingsResponse | null>(null);
   const [students, setStudents] = useState<StudentWithMask[]>([]);
+  const [importedFiles, setImportedFiles] = useState<ImportedFileRecord[]>([]);
   const [demoCount, setDemoCount] = useState(0);
   const [regulations, setRegulations] = useState<RegulationDoc[]>([]);
   const [rules, setRules] = useState<HardFilterRules>(DEFAULT_RULES_UI);
@@ -100,10 +102,11 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       setLoadError(null);
-      const [h, s, stu, reg, ru, t] = await Promise.all([
+      const [h, s, stu, imp, reg, ru, t] = await Promise.all([
         api.health(),
         api.getSettings(),
         api.getStudents(),
+        api.getImports(),
         api.getRegulations(),
         api.getRules(),
         api.getTeams(privacyView),
@@ -111,6 +114,7 @@ export default function App() {
       setHealth(h);
       setSettings(s);
       setStudents(stu.students);
+      setImportedFiles(imp.importedFiles);
       setDemoCount(stu.demoCount);
       setRegulations(reg.regulations);
       setRules(ru.rules);
@@ -328,6 +332,7 @@ export default function App() {
             ) : activeTab === 'import' ? (
               <ImportRulesView
                 demoCount={demoCount}
+                importedFiles={importedFiles}
                 rules={rules}
                 regulations={regulations}
                 onRefresh={refreshAll}

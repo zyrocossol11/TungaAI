@@ -213,9 +213,18 @@ export interface HealthResponse {
   isLoopbackRequest: boolean;
 }
 
+export interface ImportedFileRecord {
+  id: string;
+  file_name: string;
+  imported_at: string;
+  student_ids: string[];
+  count: number;
+}
+
 export interface StoreSchema {
   version: number;
   students: StudentRecord[];
+  imported_files: ImportedFileRecord[];
   regulations: RegulationDoc[];
   rules: HardFilterRules;
   teams: TeamRecord[];

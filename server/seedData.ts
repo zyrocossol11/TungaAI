@@ -349,6 +349,7 @@ Etik ve KVKK Uyumu: Proje formlarında, anketlerde ve dış yapay zeka destekli 
   return {
     version: 1,
     students,
+    imported_files: [],
     regulations,
     rules: { ...DEFAULT_RULES },
     teams: [],

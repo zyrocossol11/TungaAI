@@ -1,6 +1,7 @@
 import type {
   HardFilterRules,
   HealthResponse,
+  ImportedFileRecord,
   MatchingJob,
   PrivacyViewMode,
   PublicSettingsResponse,
@@ -102,15 +103,29 @@ export const api = {
       { method: 'POST', body: fd },
     );
   },
-  importStudents: (rows: Array<Record<string, unknown>>) =>
-    apiFetch<{ ok: boolean; importedCount: number; totalPiiWarnings: number; totalStudents: number }>(
-      '/api/students/import',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows }),
-      },
+  deleteStudentDoc: (id: string) =>
+    apiFetch<{ student: StudentWithMask }>(`/api/students/${id}/document`, {
+      method: 'DELETE',
+    }),
+  getImports: () =>
+    apiFetch<{ importedFiles: ImportedFileRecord[] }>('/api/students/imports'),
+  deleteImport: (importId: string) =>
+    apiFetch<{ ok: boolean; removedStudents: number; remainingStudents: number }>(
+      `/api/students/imports/${encodeURIComponent(importId)}`,
+      { method: 'DELETE' },
     ),
+  importStudents: (rows: Array<Record<string, unknown>>, fileName?: string) =>
+    apiFetch<{
+      ok: boolean;
+      importedCount: number;
+      totalPiiWarnings: number;
+      totalStudents: number;
+      importedFile: ImportedFileRecord | null;
+    }>('/api/students/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rows, file_name: fileName }),
+    }),
   getPayloadPreview: (id: string) =>
     apiFetch<{
       id: string;

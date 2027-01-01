@@ -12,7 +12,12 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { HardFilterRules, RegulationDoc, TrackType } from '../types';
+import type {
+  HardFilterRules,
+  ImportedFileRecord,
+  RegulationDoc,
+  TrackType,
+} from '../types';
 import { api } from '../utils/api';
 import {
   makePreviewAnonId,
@@ -22,6 +27,7 @@ import {
 
 interface ImportRulesViewProps {
   demoCount: number;
+  importedFiles: ImportedFileRecord[];
   rules: HardFilterRules;
   regulations: RegulationDoc[];
   onRefresh: () => Promise<void>;
@@ -44,6 +50,7 @@ const TARGET_FIELDS: Array<{ key: string; label: string; required?: boolean; hin
 
 export function ImportRulesView({
   demoCount,
+  importedFiles,
   rules,
   regulations,
   onRefresh,
@@ -58,6 +65,8 @@ export function ImportRulesView({
   const [columnMap, setColumnMap] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [confirmClearDemo, setConfirmClearDemo] = useState(false);
+  const [confirmDeleteImportId, setConfirmDeleteImportId] = useState<string | null>(null);
+  const [deletingImportId, setDeletingImportId] = useState<string | null>(null);
   const [csvFeedback, setCsvFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Rules state
@@ -187,6 +196,16 @@ export function ImportRulesView({
     [mappedPreview],
   );
 
+  const clearStagedFile = () => {
+    setParsedRows([]);
+    setParsedHeaders([]);
+    setFileName('');
+    setColumnMap({});
+    if (csvInputRef.current) {
+      csvInputRef.current.value = '';
+    }
+  };
+
   const handleConfirmImport = async () => {
     if (!columnMap.real_name) {
       setCsvFeedback({ type: 'error', text: 'Lütfen en az “Ad Soyad” sütununu eşleştirin.' });
@@ -195,14 +214,12 @@ export function ImportRulesView({
     setImporting(true);
     setCsvFeedback(null);
     try {
-      const res = await api.importStudents(mappedPreview);
+      const res = await api.importStudents(mappedPreview, fileName);
       setCsvFeedback({
         type: 'ok',
         text: `${res.importedCount} öğrenci yerel kasaya eklendi (${res.totalPiiWarnings} otomatik PII temizliği yapıldı).`,
       });
-      setParsedRows([]);
-      setParsedHeaders([]);
-      setFileName('');
+      clearStagedFile();
       await onRefresh();
     } catch (err) {
       setCsvFeedback({
@@ -211,6 +228,27 @@ export function ImportRulesView({
       });
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleDeleteImport = async (record: ImportedFileRecord) => {
+    setDeletingImportId(record.id);
+    setCsvFeedback(null);
+    try {
+      const res = await api.deleteImport(record.id);
+      setConfirmDeleteImportId(null);
+      setCsvFeedback({
+        type: 'ok',
+        text: `“${record.file_name}” dosyası ve bağlı ${res.removedStudents} öğrenci kaydı silindi.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setCsvFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Dosya kaydı silinemedi.',
+      });
+    } finally {
+      setDeletingImportId(null);
     }
   };
 
@@ -409,9 +447,19 @@ export function ImportRulesView({
         {parsedHeaders.length > 0 && (
           <div className="mt-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                Sütun Eşleştirme · {fileName} ({parsedRows.length} satır)
-              </p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  Sütun Eşleştirme · {fileName} ({parsedRows.length} satır)
+                </p>
+                <button
+                  type="button"
+                  onClick={clearStagedFile}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Dosyayı Kaldır
+                </button>
+              </div>
               <span className="text-xs text-teal-700 dark:text-teal-400">
                 Canlı önizlemede {mappedPreview.length} geçerli kayıt · {totalPreviewWarnings} PII uyarısı temizlenecek
               </span>
@@ -487,11 +535,7 @@ export function ImportRulesView({
             <div className="flex justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => {
-                  setParsedRows([]);
-                  setParsedHeaders([]);
-                  setFileName('');
-                }}
+                onClick={clearStagedFile}
                 className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
               >
                 İptal
@@ -506,6 +550,85 @@ export function ImportRulesView({
                   ? 'İçe aktarılıyor...'
                   : `${mappedPreview.length} Öğrenciyi Yerel Kasaya Aktar`}
               </button>
+            </div>
+          </div>
+        )}
+
+        {importedFiles.length > 0 && (
+          <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              İçe Aktarılan Dosyalar ({importedFiles.length})
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Bir dosyayı sildiğinizde, o dosyadan eklenen öğrenci kayıtları da yerel kasadan kaldırılır.
+            </p>
+            <div className="mt-3 divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+              {importedFiles.map((file) => {
+                const confirming = confirmDeleteImportId === file.id;
+                const busy = deletingImportId === file.id;
+                const dateLabel = (() => {
+                  try {
+                    return new Date(file.imported_at).toLocaleString('tr-TR', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                  } catch {
+                    return file.imported_at;
+                  }
+                })();
+                return (
+                  <div
+                    key={file.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {file.file_name}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        <span className="font-mono tabular-nums">{file.count}</span> öğrenci
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        {dateLabel}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {confirming ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDeleteImport(file)}
+                            className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+                          >
+                            {busy ? 'Siliniyor...' : 'Evet, Dosyayı ve Kayıtları Sil'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteImportId(null)}
+                            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
+                          >
+                            Vazgeç
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteImportId(file.id)}
+                          aria-label={`${file.file_name} dosyasını ve öğrenci kayıtlarını sil`}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-red-700 transition-colors hover:border-red-200 hover:bg-red-50 dark:border-slate-700 dark:text-red-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Sil
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

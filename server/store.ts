@@ -47,6 +47,7 @@ export function getStore(): StoreSchema {
     cachedStore = {
       version: parsed.version || 1,
       students: Array.isArray(parsed.students) ? parsed.students : [],
+      imported_files: Array.isArray(parsed.imported_files) ? parsed.imported_files : [],
       regulations: Array.isArray(parsed.regulations) ? parsed.regulations : [],
       rules: { ...DEFAULT_RULES, ...(parsed.rules || {}) },
       teams: Array.isArray(parsed.teams) ? parsed.teams : [],

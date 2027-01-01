@@ -70,6 +70,8 @@ export function StudentFormView({ students, onRefresh }: StudentFormViewProps) {
   const [showCleanPreview, setShowCleanPreview] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [deletingDoc, setDeletingDoc] = useState(false);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -80,6 +82,7 @@ export function StudentFormView({ students, onRefresh }: StudentFormViewProps) {
 
   const loadStudentIntoForm = (s: StudentWithMask) => {
     setSelectedId(s.id);
+    setConfirmDeleteDoc(false);
     setFeedback(null);
     setForm({
       real_name: s.private_vault.real_name,
@@ -104,6 +107,7 @@ export function StudentFormView({ students, onRefresh }: StudentFormViewProps) {
 
   const handleResetNew = () => {
     setSelectedId(null);
+    setConfirmDeleteDoc(false);
     setForm(EMPTY_FORM);
     setFeedback(null);
   };
@@ -247,6 +251,29 @@ export function StudentFormView({ students, onRefresh }: StudentFormViewProps) {
       });
     } finally {
       setUploadingDoc(false);
+    }
+  };
+
+  const handleDocDelete = async () => {
+    if (!selectedId) return;
+    setDeletingDoc(true);
+    setFeedback(null);
+    try {
+      const res = await api.deleteStudentDoc(selectedId);
+      setConfirmDeleteDoc(false);
+      loadStudentIntoForm(res.student);
+      await onRefresh();
+      setFeedback({
+        type: 'ok',
+        text: 'Yüklenen portfolyo belgesi ve ilgili özet metni silindi.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Belge silinemedi.',
+      });
+    } finally {
+      setDeletingDoc(false);
     }
   };
 
@@ -615,10 +642,44 @@ export function StudentFormView({ students, onRefresh }: StudentFormViewProps) {
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
               {selectedStudent?.portfolio_file_name && (
-                <p className="mt-1 flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                  <FileText className="h-3.5 w-3.5" />
-                  Yüklenen belge: {selectedStudent.portfolio_file_name}
-                </p>
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="flex min-w-0 items-center gap-1 truncate">
+                    <FileText className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      Yüklenen belge: {selectedStudent.portfolio_file_name}
+                    </span>
+                  </span>
+                  {confirmDeleteDoc ? (
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={deletingDoc}
+                        onClick={() => void handleDocDelete()}
+                        className="rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {deletingDoc ? 'Siliniyor...' : 'Evet, Sil'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingDoc}
+                        onClick={() => setConfirmDeleteDoc(false)}
+                        className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 dark:border-slate-700 dark:text-slate-300"
+                      >
+                        Vazgeç
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDoc(true)}
+                      aria-label={`${selectedStudent.portfolio_file_name} belgesini sil`}
+                      className="inline-flex items-center gap-1 font-medium text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 shrink-0"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Belgeyi Sil
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
