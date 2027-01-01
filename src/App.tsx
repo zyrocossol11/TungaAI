@@ -1,20 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
-  Cpu,
-  FileUp,
-  LayoutDashboard,
+  FolderCog,
   LogOut,
   Menu,
   MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  Search,
-  Settings,
   Shield,
   Sun,
-  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -37,17 +32,15 @@ import {
 } from './utils/api';
 import { AuthGateView } from './components/AuthGateView';
 import { TungaLogoIntro } from './components/TungaLogoIntro';
-import { QuickSwitcherModal, type QuickActionItem } from './components/QuickSwitcherModal';
-import { OverviewView, type NavTab } from './components/OverviewView';
-import { StudentFormView } from './components/StudentFormView';
-import { ImportRulesView } from './components/ImportRulesView';
-import { MatchingCenterView } from './components/MatchingCenterView';
 import { TeamsView } from './components/TeamsView';
 import { ApprovedTeamsView } from './components/ApprovedTeamsView';
 import { AssistantView } from './components/AssistantView';
+import { DataRulesView } from './components/DataRulesView';
 import { AdminPanelView } from './components/AdminPanelView';
 import { SettingsModal } from './components/SettingsModal';
 import { testConnection } from './lib/firebase';
+
+export type NavTab = 'teams' | 'approved' | 'assistant' | 'data' | 'admin';
 
 const DEFAULT_RULES_UI: HardFilterRules = {
   min_team_size: 2,
@@ -67,15 +60,13 @@ interface NavItemDef {
   adminOnly?: boolean;
 }
 
+// Client sees ONLY 3 core items; Admin sees 5.
 const NAV_ITEMS: NavItemDef[] = [
-  { id: 'overview', label: 'Genel Bakış', icon: LayoutDashboard },
-  { id: 'student', label: 'Öğrenciler', icon: UserPlus },
-  { id: 'import', label: 'Dosya & Kurallar', icon: FileUp },
-  { id: 'matching', label: 'Eşleştirme', icon: Cpu },
   { id: 'teams', label: 'Takımlar', icon: Users },
   { id: 'approved', label: 'Onaylanan Takımlar', icon: CheckCircle2 },
   { id: 'assistant', label: 'AI Asistan', icon: MessageSquare },
-  { id: 'admin', label: 'Yönetim Paneli', icon: Shield, adminOnly: true },
+  { id: 'data', label: 'Veri & Kurallar', icon: FolderCog, adminOnly: true },
+  { id: 'admin', label: 'Yönetim', icon: Shield, adminOnly: true },
 ];
 
 export default function App() {
@@ -83,12 +74,11 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<PublicStaffUser | null>(null);
   const [showIntro, setShowIntro] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [activeTab, setActiveTab] = useState<NavTab>('teams');
   const [selectedApprovedTeamId, setSelectedApprovedTeamId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -167,22 +157,6 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [currentUser]);
 
-  // Cmd/Ctrl + K quick switcher shortcut
-  useEffect(() => {
-    if (!currentUser) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setQuickSearchOpen((v) => !v);
-      }
-      if (e.key === 'Escape') {
-        setQuickSearchOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentUser]);
-
   const refreshTeams = useCallback(
     async (view: PrivacyViewMode = privacyView) => {
       const res = await api.getTeams(view);
@@ -199,20 +173,20 @@ export default function App() {
       setLoadError(null);
       const promises = [
         api.getStudents(),
-        api.getImports(),
-        api.getRegulations(),
-        api.getRules(),
         api.getTeams(privacyView),
+        currentUser.role === 'admin' ? api.getImports() : Promise.resolve(null),
+        currentUser.role === 'admin' ? api.getRegulations() : Promise.resolve(null),
+        currentUser.role === 'admin' ? api.getRules() : Promise.resolve(null),
         currentUser.role === 'admin' ? api.getSettings() : Promise.resolve(null),
       ] as const;
-      const [stu, imp, reg, ru, t, s] = await Promise.all(promises);
+      const [stu, t, imp, reg, ru, s] = await Promise.all(promises);
       setStudents(stu.students);
-      setImportedFiles(imp.importedFiles);
       setDemoCount(stu.demoCount);
-      setRegulations(reg.regulations);
-      setRules(ru.rules);
       setTeams(t.teams);
       setUnmatched(t.unmatched);
+      if (imp) setImportedFiles(imp.importedFiles);
+      if (reg) setRegulations(reg.regulations);
+      if (ru) setRules(ru.rules);
       if (s) setSettings(s);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Veriler yüklenemedi.');
@@ -229,7 +203,7 @@ export default function App() {
 
   const handleAuthenticated = (user: PublicStaffUser) => {
     setCurrentUser(user);
-    setActiveTab('overview');
+    setActiveTab('teams');
     const skipIntro =
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -248,13 +222,13 @@ export default function App() {
     setCurrentUser(null);
     setShowIntro(false);
     setSettings(null);
-    setActiveTab('overview');
+    setActiveTab('teams');
     const status = await api.authStatus().catch(() => null);
     if (status) setAuthStatus(status);
   };
 
   const navigate = (tab: NavTab) => {
-    if (tab === 'admin' && !isAdmin) return;
+    if ((tab === 'admin' || tab === 'data') && !isAdmin) return;
     setActiveTab(tab);
     if (tab !== 'approved') setSelectedApprovedTeamId(null);
     setMobileMenuOpen(false);
@@ -272,32 +246,7 @@ export default function App() {
   };
 
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
-  const approvedTeams = teams.filter((t) => t.status === 'approved');
-
-  const quickActions: QuickActionItem[] = [
-    ...visibleNavItems.map((item) => ({
-      id: `nav_${item.id}`,
-      label: item.label,
-      group: 'Sayfalar',
-      onSelect: () => navigate(item.id),
-    })),
-    {
-      id: 'toggle_theme',
-      label: darkMode ? 'Açık Temaya Geç' : 'Koyu Temaya Geç',
-      group: 'Görünüm',
-      onSelect: () => setDarkMode((d) => !d),
-    },
-    ...(isAdmin
-      ? [
-          {
-            id: 'open_settings',
-            label: 'Bağlantı Ayarları (Strata / Güncelleme)',
-            group: 'Yönetici',
-            onSelect: () => setSettingsOpen(true),
-          },
-        ]
-      : []),
-  ];
+  const approvedCount = teams.filter((t) => t.status === 'approved').length;
 
   // Initial auth loading state
   if (!authStatus) {
@@ -336,7 +285,7 @@ export default function App() {
         {/* Desktop Collapsible Sidebar (Toggle by clicking logo; hover shows collapse icon) */}
         <aside
           className={`hidden shrink-0 flex-col border-r border-slate-200/90 bg-white/95 backdrop-blur transition-[width] duration-200 ease-out lg:sticky lg:top-0 lg:flex lg:h-screen dark:border-slate-800/90 dark:bg-slate-900/95 ${
-            sidebarCollapsed ? 'w-[76px]' : 'w-64'
+            sidebarCollapsed ? 'w-[76px]' : 'w-60'
           }`}
         >
           <div className="flex h-16 items-center border-b border-slate-200/80 px-3.5 dark:border-slate-800/80">
@@ -392,9 +341,9 @@ export default function App() {
                   {!sidebarCollapsed && (
                     <span className="flex flex-1 items-center justify-between gap-2 truncate">
                       <span className="truncate">{item.label}</span>
-                      {item.id === 'approved' && approvedTeams.length > 0 && (
+                      {item.id === 'approved' && approvedCount > 0 && (
                         <span className="font-mono text-[11px] tabular-nums opacity-75">
-                          {approvedTeams.length}
+                          {approvedCount}
                         </span>
                       )}
                     </span>
@@ -484,102 +433,57 @@ export default function App() {
 
         {/* Main Column */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200/90 bg-white/90 px-4 backdrop-blur sm:px-6 dark:border-slate-800/90 dark:bg-slate-900/90">
+          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/85 px-4 backdrop-blur sm:px-6 dark:border-slate-800/80 dark:bg-slate-900/85">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Menüyü aç"
-                className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 <Menu className="h-5 w-5" />
               </button>
-              <span className="truncate text-sm font-medium text-slate-700 dark:text-slate-200">
-                Merhaba, <strong className="font-semibold">{currentUser.display_name}</strong>
+              <span className="truncate text-sm text-slate-600 dark:text-slate-300">
+                Merhaba, <strong className="font-semibold text-slate-900 dark:text-slate-100">{currentUser.display_name}</strong>
               </span>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setQuickSearchOpen(true)}
-                aria-label="Hızlı geçiş"
-                className="hidden items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-500 transition-colors hover:border-teal-400 hover:text-slate-800 sm:inline-flex dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span>Hızlı Geçiş</span>
-                <kbd className="font-mono text-[10px] opacity-70">⌘K</kbd>
-              </button>
-
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
-                >
-                  <Settings className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Bağlantı Ayarları</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setDarkMode((d) => !d)}
-                aria-label={darkMode ? 'Açık temaya geç' : 'Koyu temaya geç'}
-                className="rounded-xl border border-slate-200 bg-white p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 shrink-0"
-              >
-                {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              aria-label={darkMode ? 'Açık temaya geç' : 'Koyu temaya geç'}
+              className="rounded-xl border border-slate-200 bg-white p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 shrink-0"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
           </header>
 
-          <main className="mx-auto w-full max-w-[1360px] flex-1 px-4 py-6 sm:px-6 lg:py-8">
+          <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:py-8">
             {loadError && (
               <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
                 {loadError}
               </div>
             )}
 
-            {loadingWorkspace && students.length === 0 ? (
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {[1, 2, 3, 4].map((n) => (
+            {loadingWorkspace && teams.length === 0 && students.length === 0 ? (
+              <div className="grid gap-5 lg:grid-cols-2">
+                {[1, 2].map((n) => (
                   <div
                     key={n}
-                    className="h-28 animate-pulse rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+                    className="h-48 animate-pulse rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
                   />
                 ))}
               </div>
-            ) : activeTab === 'overview' ? (
-              <OverviewView
-                userName={currentUser.display_name}
-                students={students}
-                teams={teams}
-                unmatched={unmatched}
-                onNavigate={navigate}
-              />
-            ) : activeTab === 'student' ? (
-              <StudentFormView students={students} onRefresh={refreshAll} />
-            ) : activeTab === 'import' ? (
-              <ImportRulesView
-                demoCount={demoCount}
-                importedFiles={importedFiles}
-                rules={rules}
-                regulations={regulations}
-                onRefresh={refreshAll}
-              />
-            ) : activeTab === 'matching' ? (
-              <MatchingCenterView
-                onCompleted={() => refreshAll()}
-                onGoToTeams={() => navigate('teams')}
-              />
             ) : activeTab === 'teams' ? (
               <TeamsView
+                isAdmin={isAdmin}
+                studentCount={students.length}
                 privacyView={privacyView}
                 onChangePrivacyView={handleChangePrivacyView}
                 teams={teams}
                 unmatched={unmatched}
                 onRefresh={(v) => refreshTeams(v)}
-                onGoToMatching={() => navigate('matching')}
+                onMatchingCompleted={refreshAll}
                 onOpenApprovedTeam={openApprovedTeam}
               />
             ) : activeTab === 'approved' ? (
@@ -599,6 +503,15 @@ export default function App() {
                 studentCount={students.length}
                 onTeamsUpdated={() => refreshTeams(privacyView)}
               />
+            ) : activeTab === 'data' && isAdmin ? (
+              <DataRulesView
+                students={students}
+                demoCount={demoCount}
+                importedFiles={importedFiles}
+                rules={rules}
+                regulations={regulations}
+                onRefresh={refreshAll}
+              />
             ) : isAdmin ? (
               <AdminPanelView
                 settings={settings}
@@ -617,14 +530,6 @@ export default function App() {
           onUpdated={refreshAll}
         />
       )}
-
-      <QuickSwitcherModal
-        open={quickSearchOpen}
-        onClose={() => setQuickSearchOpen(false)}
-        actions={quickActions}
-        approvedTeams={approvedTeams}
-        onOpenApprovedTeam={openApprovedTeam}
-      />
     </div>
   );
 }
