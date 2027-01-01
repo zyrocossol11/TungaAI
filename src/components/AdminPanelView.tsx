@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  Copy,
+  ExternalLink,
   Loader2,
   Plus,
   RefreshCw,
@@ -17,7 +19,9 @@ import type { PublicSettingsResponse, PublicStaffUser } from '../types';
 import { api, type DatasetOption } from '../utils/api';
 import {
   auth,
+  CloudBackupAuthError,
   fetchAnonymizedBackup,
+  FIREBASE_AUTH_SETTINGS_URL,
   pushAnonymizedBackup,
   signInCloudBackup,
   signOutCloudBackup,
@@ -50,6 +54,8 @@ export function AdminPanelView({ settings, onOpenSettings }: AdminPanelViewProps
   const [fbUser, setFbUser] = useState<User | null>(auth.currentUser);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [remoteSummary, setRemoteSummary] = useState<RemoteBackupSummary | null>(null);
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   const loadStaff = useCallback(async () => {
     try {
@@ -156,6 +162,8 @@ export function AdminPanelView({ settings, onOpenSettings }: AdminPanelViewProps
   const handleCloudConnect = async () => {
     setCloudBusy(true);
     setError(null);
+    setUnauthorizedDomain(null);
+    setCopiedDomain(false);
     try {
       const user = await signInCloudBackup();
       setFbUser(user);
@@ -163,9 +171,22 @@ export function AdminPanelView({ settings, onOpenSettings }: AdminPanelViewProps
       setRemoteSummary(summary);
       showNotice('Anonim bulut yedeği hesabı bağlandı.');
     } catch (err) {
+      if (err instanceof CloudBackupAuthError && err.code === 'auth/unauthorized-domain') {
+        setUnauthorizedDomain(err.domain || window.location.hostname);
+      }
       setError(err instanceof Error ? err.message : 'Google ile bağlantı kurulamadı.');
     } finally {
       setCloudBusy(false);
+    }
+  };
+
+  const handleCopyDomain = async (domain: string) => {
+    try {
+      await navigator.clipboard.writeText(domain);
+      setCopiedDomain(true);
+      window.setTimeout(() => setCopiedDomain(false), 2500);
+    } catch {
+      setCopiedDomain(false);
     }
   };
 
@@ -470,23 +491,63 @@ export function AdminPanelView({ settings, onOpenSettings }: AdminPanelViewProps
           </div>
 
           {!fbUser ? (
-            <div className="mt-6 flex flex-col items-start gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 dark:border-slate-700 dark:bg-slate-950/60">
-              <p className="text-sm text-slate-700 dark:text-slate-300">
-                Başka bilgisayarlardan anonim takım ve yol haritası yedeğine ulaşmak için yönetici Google hesabınızı bağlayın.
-              </p>
-              <button
-                type="button"
-                disabled={cloudBusy}
-                onClick={() => void handleCloudConnect()}
-                className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-60 tunga-glow-primary dark:bg-teal-600 dark:hover:bg-teal-500"
-              >
-                {cloudBusy ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Cloud className="h-4 w-4" />
-                )}
-                Google ile Bulut Yedeğini Bağla
-              </button>
+            <div className="mt-6 space-y-4">
+              <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 dark:border-slate-700 dark:bg-slate-950/60">
+                <p className="text-sm text-slate-700 dark:text-slate-300">
+                  Başka bilgisayarlardan anonim takım ve yol haritası yedeğine ulaşmak için yönetici Google hesabınızı bağlayın.
+                </p>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={() => void handleCloudConnect()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-60 tunga-glow-primary dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  {cloudBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Cloud className="h-4 w-4" />
+                  )}
+                  Google ile Bulut Yedeğini Bağla
+                </button>
+              </div>
+
+              {unauthorizedDomain && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-5 text-xs leading-relaxed text-amber-950 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-100">
+                  <p className="text-sm font-semibold">
+                    Bu adres için Firebase’de tek seferlik izin gerekiyor
+                  </p>
+                  <p className="mt-1 opacity-90">
+                    Firebase Authentication, güvenlik nedeniyle yalnızca izin verdiğiniz alan adlarından Google ile girişe izin verir. Aşağıdaki alan adını ekleyip tekrar deneyin:
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <code className="rounded-lg border border-amber-300/80 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200">
+                      {unauthorizedDomain}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDomain(unauthorizedDomain)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 bg-white px-3 py-1.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-900/50"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      {copiedDomain ? 'Kopyalandı' : 'Alan Adını Kopyala'}
+                    </button>
+                    <a
+                      href={FIREBASE_AUTH_SETTINGS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3 py-1.5 font-medium text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500"
+                    >
+                      Firebase Ayarlarını Aç
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                  <ol className="mt-3 list-decimal space-y-1 pl-4 opacity-90">
+                    <li>Açılan sayfada <strong>Authorized domains (Yetkili alan adları)</strong> bölümüne gelin.</li>
+                    <li><strong>Add domain</strong> düğmesine basıp yukarıdaki alan adını yapıştırın ve kaydedin.</li>
+                    <li>Ardından bu ekrana dönüp <strong>Google ile Bulut Yedeğini Bağla</strong> düğmesine tekrar basın.</li>
+                  </ol>
+                </div>
+              )}
             </div>
           ) : (
             <div className="mt-6 space-y-4">

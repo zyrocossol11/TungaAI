@@ -91,9 +91,53 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
+export class CloudBackupAuthError extends Error {
+  code: string;
+  domain?: string;
+
+  constructor(code: string, message: string, domain?: string) {
+    super(message);
+    this.name = 'CloudBackupAuthError';
+    this.code = code;
+    this.domain = domain;
+  }
+}
+
 export async function signInCloudBackup(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    const currentDomain = typeof window !== 'undefined' ? window.location.hostname : '';
+
+    if (code === 'auth/unauthorized-domain') {
+      throw new CloudBackupAuthError(
+        code,
+        `Bu alan adı (${currentDomain || 'mevcut adres'}) Firebase Google Giriş yetkili listesinde henüz ekli değil. Aşağıdaki adımdan alan adını ekleyip tekrar deneyin.`,
+        currentDomain,
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new CloudBackupAuthError(
+        code,
+        'Tarayıcı Google giriş penceresini engelledi. Açılır pencere (pop-up) iznini açıp tekrar deneyin.',
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new CloudBackupAuthError(
+        code,
+        'Google giriş penceresi tamamlanmadan kapatıldı.',
+      );
+    }
+    throw error;
+  }
 }
 
 export async function signOutCloudBackup(): Promise<void> {
